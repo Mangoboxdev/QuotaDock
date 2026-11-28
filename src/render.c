@@ -215,7 +215,7 @@ void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UI
 
 /* Draw a rounded progress arc with optional 1%-precision white pacing dot.
    - Dual-window mode: top arc (198 deg, +144 deg) & bottom arc (162 deg, -144 deg)
-   - Single-window / balance mode: 330 deg ring with a 30 deg top notch (-75 deg, +330 deg) */
+   - Single-window / balance mode: 270 deg fuel-gauge dial (135 deg -> +270 deg, bottom 90 deg opening) */
 static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
                            REAL cx, REAL cy, REAL radius, REAL stroke_w,
                            const QuotaWindow *win, double now_secs,
@@ -425,10 +425,10 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
                                &pq->secondary, now_secs, cfg->show_pace_dots, s, 162.0f, -144.0f);
             } else {
-                /* Single-window / balance provider: 330 deg gauge ring with a 30 deg top notch */
+                /* Single-window / balance provider: 270 deg automotive fuel-gauge dial (bottom-left 0% -> top -> bottom-right 100%) */
                 const QuotaWindow *single = pq->secondary.valid ? &pq->secondary : &pq->primary;
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
-                               single, now_secs, cfg->show_pace_dots, s, -75.0f, 330.0f);
+                               single, now_secs, cfg->show_pace_dots, s, 135.0f, 270.0f);
             }
             svg_draw_provider_logo(g, pid, cx, cy, 15.8f * s, pal.logo_color);
         } else {
