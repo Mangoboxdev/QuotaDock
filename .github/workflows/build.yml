@@ -16,16 +16,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup MSYS2 MinGW-w64 toolchain
+      - name: Setup MSYS2 UCRT64 toolchain
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-make
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
 
       - name: Static analysis (-fanalyzer)
         shell: msys2 {0}
@@ -53,7 +53,7 @@ jobs:
           Get-Item dist/QuotaDock-Portable/QuotaDock.exe, dist/QuotaDock-Portable-win64.zip
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: QuotaDock-Portable-win64
           path: |
@@ -67,8 +67,12 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
             gh release upload $tag dist/QuotaDock-Portable/QuotaDock.exe dist/QuotaDock-Portable-win64.zip --clobber
           } else {
             gh release create $tag dist/QuotaDock-Portable/QuotaDock.exe dist/QuotaDock-Portable-win64.zip --title "QuotaDock $tag" --generate-notes
