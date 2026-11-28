@@ -106,6 +106,10 @@ int main(void) {
         saved.pos_y = -240;
         saved.horizontal = true;
         saved.visible[PROV_CLAUDE] = false;
+        saved.visible[PROV_COPILOT] = true;
+        saved.visible[PROV_DEEPSEEK] = true;
+        saved.visible[PROV_MINIMAX] = true;
+        saved.hide_unauth = false;
         saved.edge_hide_ms = 3500;
         saved.card_hide_ms = 1200;
         config_save(&saved);
@@ -115,6 +119,10 @@ int main(void) {
         CHECK(loaded.pos_y == -240);
         CHECK(loaded.horizontal == true);
         CHECK(loaded.visible[PROV_CLAUDE] == false);
+        CHECK(loaded.visible[PROV_COPILOT] == true);
+        CHECK(loaded.visible[PROV_DEEPSEEK] == true);
+        CHECK(loaded.visible[PROV_MINIMAX] == true);
+        CHECK(loaded.hide_unauth == false);
         CHECK(loaded.edge_hide_ms == 3500);
         CHECK(loaded.card_hide_ms == 1200);
 
@@ -159,6 +167,33 @@ int main(void) {
         CHECK(dst.groups[0].secondary.valid && dst.groups[0].secondary.remaining_percent == 28);
         CHECK(!dst.groups[1].secondary.valid); /* expired weekly must not be kept */
         CHECK(dst.secondary.valid && dst.secondary.remaining_percent == 28);
+    }
+
+    /* 8. Dynamic shown-providers filtering with hide_unauth and non-empty fallback */
+    {
+        AppConfig cfg;
+        config_init_defaults(&cfg);
+        CHECK(cfg.hide_unauth == true);
+        CHECK(cfg.visible[PROV_MINIMAX] == false);
+        CHECK(cfg.visible[PROV_COPILOT] == true);
+        CHECK(cfg.visible[PROV_DEEPSEEK] == true);
+
+        QuotaSnapshot snap;
+        memset(&snap, 0, sizeof(snap));
+        for (int i = 0; i < PROV_COUNT; i++) snap.providers[i].state = STATE_NO_AUTH;
+        snap.providers[PROV_CODEX].state = STATE_OK;
+        snap.providers[PROV_COPILOT].state = STATE_OK;
+        snap.providers[PROV_DEEPSEEK].state = STATE_OK;
+
+        ProviderId shown[PROV_COUNT];
+        int cnt = quota_collect_shown_providers(&cfg, &snap, shown);
+        CHECK(cnt == 3);
+        CHECK(shown[0] == PROV_CODEX && shown[1] == PROV_COPILOT && shown[2] == PROV_DEEPSEEK);
+
+        /* If all providers are NO_AUTH, fallback shows all user-checked providers (never 0) */
+        for (int i = 0; i < PROV_COUNT; i++) snap.providers[i].state = STATE_NO_AUTH;
+        cnt = quota_collect_shown_providers(&cfg, &snap, shown);
+        CHECK(cnt == PROV_COUNT - 1); /* all except MiniMax */
     }
 
     printf("ALL UNIT TESTS PASSED\n");

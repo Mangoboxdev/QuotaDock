@@ -20,8 +20,8 @@ typedef struct {
     RECT refresh_btn_rect; /* Hit-test rect for manual refresh button inside card */
 } CardLayout;
 
-/* Compute pixel layout for main floating dock */
-void render_calc_dock_layout(const AppConfig *cfg, UINT dpi, DockLayout *out);
+/* Compute pixel layout for main floating dock (snap is optional; used when hide_unauth is enabled) */
+void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UINT dpi, DockLayout *out);
 
 /* Render dock into a layered window using UpdateLayeredWindow.
    dst_pos (optional) atomically updates window position together with size & pixels (zero flicker).
@@ -32,7 +32,7 @@ void render_dock_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot 
                            const POINT *dst_pos);
 
 /* Compute compact edge-tab dimensions and render collapsed edge handle with subtle status pips */
-void render_calc_collapsed_size(DockEdge edge, UINT dpi, int *out_w, int *out_h);
+void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int *out_w, int *out_h);
 void render_collapsed_dock_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot *snap,
                                      const DockLayout *layout, DockEdge edge, UINT dpi,
                                      int tab_w, int tab_h, const POINT *dst_pos);

@@ -21,13 +21,14 @@ void config_init_defaults(AppConfig *cfg) {
     cfg->show_pace_dots = true;    /* White recommended-usage dot */
     cfg->lock_position = false;
     cfg->snap_edges = true;
+    cfg->hide_unauth = true;       /* Auto-hide unauthenticated providers so the pill stays compact */
     cfg->edge_hide_ms = 0;         /* 0 = always expanded; user can enable & customize */
     cfg->card_hide_ms = 500;       /* 0.5s default popup card auto-hide delay */
     cfg->opacity = 246;
     cfg->refresh_secs = 120;
-    cfg->visible[PROV_CODEX] = true;
-    cfg->visible[PROV_ANTIGRAVITY] = true;
-    cfg->visible[PROV_CLAUDE] = true;
+    for (int i = 0; i < PROV_COUNT; i++) {
+        cfg->visible[i] = (i != PROV_MINIMAX); /* MiniMax defaults hidden until toggled on */
+    }
     cfg->ring_scale_pct = 100;
 }
 
@@ -108,15 +109,19 @@ void config_load(AppConfig *cfg) {
     cfg->show_pace_dots = GetPrivateProfileIntW(L"Window", L"ShowPaceDots", cfg->show_pace_dots ? 1 : 0, ini) != 0;
     cfg->lock_position  = GetPrivateProfileIntW(L"Window", L"LockPosition", cfg->lock_position ? 1 : 0, ini) != 0;
     cfg->snap_edges     = GetPrivateProfileIntW(L"Window", L"SnapEdges", cfg->snap_edges ? 1 : 0, ini) != 0;
+    cfg->hide_unauth    = GetPrivateProfileIntW(L"Window", L"HideUnauth", cfg->hide_unauth ? 1 : 0, ini) != 0;
     cfg->edge_hide_ms   = (int)GetPrivateProfileIntW(L"Window", L"EdgeHideMs", cfg->edge_hide_ms, ini);
     cfg->card_hide_ms   = (int)GetPrivateProfileIntW(L"Window", L"CardHideMs", cfg->card_hide_ms, ini);
     cfg->opacity        = (int)GetPrivateProfileIntW(L"Window", L"Opacity", cfg->opacity, ini);
     cfg->ring_scale_pct = (int)GetPrivateProfileIntW(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
     cfg->refresh_secs   = (int)GetPrivateProfileIntW(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
 
-    cfg->visible[PROV_CODEX]       = GetPrivateProfileIntW(L"Providers", L"Codex", 1, ini) != 0;
-    cfg->visible[PROV_ANTIGRAVITY] = GetPrivateProfileIntW(L"Providers", L"Antigravity", 1, ini) != 0;
-    cfg->visible[PROV_CLAUDE]      = GetPrivateProfileIntW(L"Providers", L"Claude", 1, ini) != 0;
+    int vis_count = 0;
+    for (int i = 0; i < PROV_COUNT; i++) {
+        int def_v = cfg->visible[i] ? 1 : 0;
+        cfg->visible[i] = GetPrivateProfileIntW(L"Providers", provider_ini_key((ProviderId)i), def_v, ini) != 0;
+        if (cfg->visible[i]) vis_count++;
+    }
 
     if (cfg->edge_hide_ms < 0) cfg->edge_hide_ms = 0;
     if (cfg->edge_hide_ms > 0 && cfg->edge_hide_ms < 500) cfg->edge_hide_ms = 500;
@@ -130,7 +135,7 @@ void config_load(AppConfig *cfg) {
     if (cfg->ring_scale_pct < 80 || cfg->ring_scale_pct > 140) cfg->ring_scale_pct = 100;
 
     /* Ensure at least one provider is visible */
-    if (!cfg->visible[PROV_CODEX] && !cfg->visible[PROV_ANTIGRAVITY] && !cfg->visible[PROV_CLAUDE]) {
+    if (vis_count == 0) {
         cfg->visible[PROV_CODEX] = true;
         cfg->visible[PROV_ANTIGRAVITY] = true;
         cfg->visible[PROV_CLAUDE] = true;
@@ -157,15 +162,16 @@ void config_save(const AppConfig *cfg) {
     write_int_ini(L"Window", L"ShowPaceDots", cfg->show_pace_dots ? 1 : 0, ini);
     write_int_ini(L"Window", L"LockPosition", cfg->lock_position ? 1 : 0, ini);
     write_int_ini(L"Window", L"SnapEdges", cfg->snap_edges ? 1 : 0, ini);
+    write_int_ini(L"Window", L"HideUnauth", cfg->hide_unauth ? 1 : 0, ini);
     write_int_ini(L"Window", L"EdgeHideMs", cfg->edge_hide_ms, ini);
     write_int_ini(L"Window", L"CardHideMs", cfg->card_hide_ms, ini);
     write_int_ini(L"Window", L"Opacity", cfg->opacity, ini);
     write_int_ini(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
     write_int_ini(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
 
-    write_int_ini(L"Providers", L"Codex", cfg->visible[PROV_CODEX] ? 1 : 0, ini);
-    write_int_ini(L"Providers", L"Antigravity", cfg->visible[PROV_ANTIGRAVITY] ? 1 : 0, ini);
-    write_int_ini(L"Providers", L"Claude", cfg->visible[PROV_CLAUDE] ? 1 : 0, ini);
+    for (int i = 0; i < PROV_COUNT; i++) {
+        write_int_ini(L"Providers", provider_ini_key((ProviderId)i), cfg->visible[i] ? 1 : 0, ini);
+    }
 }
 
 bool config_is_autostart_enabled(void) {

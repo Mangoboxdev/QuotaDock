@@ -1,23 +1,26 @@
-QuotaDock 便携版 使用说明
-==========================
+QuotaDock 便携版 使用说明 (v1.1.0)
+==================================
 
 1. 运行方式
-   直接双击 QuotaDock.exe 即可运行，无需安装，零外部依赖。
+   直接双击 QuotaDock.exe 即可运行，无需安装，零第三方依赖。
    配置文件 QuotaDock.ini 会自动保存在本程序同目录下。
 
 2. 看懂上下双圆弧与白点（左 0% -> 右 100%）
-   - 上圆弧 = 5小时剩余额度；下圆弧 = 每周（7天）剩余额度
+   - 上圆弧 = 短周期剩余额度（5小时滚动窗口 / Cursor Auto 池）
+   - 下圆弧 = 长周期剩余额度（每周 / 月度高级请求 / Cursor API 池 / DeepSeek 余额健康度）
    - 颜色：剩余 >= 30% 绿色，10%~29% 橙色，< 10% 红色；未登录显示上下虚线弧
    - 白色小圆点（1% 刻度步进） = 当前时间点的匀速建议剩余线：
        * 绿色弧线超过白点（在白点右侧） -> 用量偏省，额度富余
        * 弧线短于白点（在白点左侧）     -> 消耗偏快，注意节奏
+   - DeepSeek 余额模式：详情卡片直接显示人民币/美元总余额与充值/赠送明细
 
 3. 交互与设置
-   - 鼠标悬停「三个点」：弹出全部订阅总览卡片，移开后按自定义时间自动隐藏（默认 0.5 秒）
+   - 鼠标悬停「三个点」：弹出已接入订阅的总览卡片（5 项及以上自动双列排布），移开后按自定义时间自动隐藏（默认 0.5 秒）
    - 鼠标悬停单个圆环：无焦点弹出该订阅详情，移开后按自定义时间自动隐藏
    - 鼠标移入详情卡片内可点击右上角刷新按钮，移出卡片后自动隐藏
-   - 按住拖动：自由摆放位置，靠近屏幕四边 32px 自动实时磁吸贴边并记住坐标
+   - 按住拖动：自由摆放位置，靠近屏幕四边自动实时磁吸贴边并记住坐标
    - 右键浮窗或托盘图标：
+       * 「显示订阅项」：支持单独勾选全部 10 个平台，默认开启「自动隐藏未登录项」
        * 切换 竖排 / 横排胶囊、深色 / 浅色主题、尺寸缩放
        * 自动收起设置：
            - 浮窗贴边收起（关闭 / 2秒 / 3秒 / 5秒 / 10秒 / 自定义秒数）：
@@ -26,10 +29,15 @@ QuotaDock 便携版 使用说明
        * 开关 建议用量白点、始终置顶、锁定位置、边缘自动吸附
        * 勾选「开机自动启动」（把便携文件夹挪到别处后再运行会自动同步新路径）
 
-4. 凭证自动读取说明（无需手动填写密钥）
-   - Codex：读取 ~/.codex/auth.json
-   - 反重力 (Antigravity)：优先读取 Windows 凭据 gemini:antigravity 或 ~/.gemini 凭证；
-     若云端凭证过期，自动连接本机运行中的 Antigravity 服务兜底
-   - Claude：自动探测 CLAUDE_CODE_OAUTH_TOKEN、Windows 凭据管理器
-     (Claude Code-credentials) 或 ~/.claude/.credentials.json
-     （若提示未登录，在终端执行 claude login 登录后点击刷新即可）
+4. 10 大平台凭证自动读取说明（无需手动填写密钥）
+   - Codex：~/.codex/auth.json（或 %CODEX_HOME%\auth.json）
+   - 反重力 (Antigravity)：Windows 凭据 gemini:antigravity 或 ~/.gemini 凭证，
+     云端短暂异常时自动降级本地服务并保留未过期周配额
+   - Claude：CLAUDE_CODE_OAUTH_TOKEN / Windows 凭据 Claude Code-credentials / ~/.claude/.credentials.json
+   - GitHub Copilot：COPILOT_GITHUB_TOKEN / Windows 凭据 (copilot-cli / gh:github.com) / github-copilot/{apps,hosts}.json
+   - DeepSeek：~/.dsh/.credentials.yaml（DeepSeek Harness 平台登录态）或 DEEPSEEK_API_KEY
+   - Grok：复用 ~/.grok/bin/grok.exe（grok login 登录态）
+   - Cursor：%APPDATA%\Cursor\auth.json 或 %APPDATA%\Cursor\User\globalStorage\state.vscdb（只读）
+   - OpenCode Go：~/.local/share/opencode/opencode.db / auth.json / OPENCODE_API_KEY
+   - Kimi Code：~/.kimi/config.toml + ~/.kimi/credentials/<name>.json / KIMI_CODE_API_KEY
+   - MiniMax Code（默认隐藏，菜单勾选启用）：MINIMAX_API_KEY 或 ~/.minimax/{config,credentials}.json

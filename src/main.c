@@ -51,10 +51,9 @@ enum {
     CMD_CARD_HIDE_3S,
     CMD_CARD_HIDE_5S,
     CMD_CARD_HIDE_CUSTOM,
-    CMD_VIS_CODEX,
-    CMD_VIS_ANTIGRAVITY,
-    CMD_VIS_CLAUDE,
-    CMD_SCALE_85,
+    CMD_TOGGLE_HIDE_UNAUTH,
+    CMD_VIS_BASE = 1100, /* CMD_VIS_BASE + 0 .. PROV_COUNT - 1 */
+    CMD_SCALE_85 = 1200,
     CMD_SCALE_100,
     CMD_SCALE_120,
     CMD_INTERVAL_60,
@@ -163,33 +162,55 @@ static void enable_per_monitor_dpi(void) {
  * ============================================================================ */
 
 static void build_tray_tooltip(wchar_t *out, size_t cap) {
-    wchar_t parts[PROV_COUNT][48];
-    const wchar_t *short_names[PROV_COUNT] = { L"Codex", L"反重力", L"Claude" };
+    if (!out || cap == 0) return;
+    wcsncpy(out, L"QuotaDock", cap - 1);
+    out[cap - 1] = L'\0';
+    size_t len = wcslen(out);
 
+    QuotaSnapshot snap_copy;
     EnterCriticalSection(&g_app.cs);
-    for (int i = 0; i < PROV_COUNT; i++) {
-        const ProviderQuota *pq = &g_app.snap.providers[i];
-        if (pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid)) {
+    snap_copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+
+    ProviderId shown[PROV_COUNT];
+    int n = quota_collect_shown_providers(&g_app.cfg, &snap_copy, shown);
+    int added = 0;
+
+    for (int i = 0; i < n; i++) {
+        ProviderId pid = shown[i];
+        const ProviderQuota *pq = &snap_copy.providers[pid];
+        const wchar_t *sname = provider_short_name(pid);
+        wchar_t item[48] = {0};
+        if (pq->state == STATE_OK && pq->is_balance_mode && pq->balance_primary[0]) {
+            _snwprintf(item, 48, L"%ls %ls", sname, pq->balance_primary);
+        } else if (pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid)) {
             if (pq->primary.valid && pq->secondary.valid) {
-                _snwprintf(parts[i], 48, L"%ls %d%%/%d%%", short_names[i],
+                _snwprintf(item, 48, L"%ls %d%%/%d%%", sname,
                            pq->primary.remaining_percent, pq->secondary.remaining_percent);
             } else {
                 const QuotaWindow *w = pq->primary.valid ? &pq->primary : &pq->secondary;
-                _snwprintf(parts[i], 48, L"%ls %d%%", short_names[i], w->remaining_percent);
+                _snwprintf(item, 48, L"%ls %d%%", sname, w->remaining_percent);
             }
-        } else if (pq->state == STATE_NO_AUTH) {
-            _snwprintf(parts[i], 48, L"%ls 未登录", short_names[i]);
         } else if (pq->state == STATE_LOADING) {
-            _snwprintf(parts[i], 48, L"%ls ...", short_names[i]);
+            _snwprintf(item, 48, L"%ls ...", sname);
+        } else if (pq->state == STATE_ERROR) {
+            _snwprintf(item, 48, L"%ls 异常", sname);
         } else {
-            _snwprintf(parts[i], 48, L"%ls 异常", short_names[i]);
+            continue;
         }
-        parts[i][47] = L'\0';
-    }
-    LeaveCriticalSection(&g_app.cs);
+        item[47] = L'\0';
 
-    _snwprintf(out, cap, L"QuotaDock\n%ls | %ls | %ls", parts[0], parts[1], parts[2]);
-    out[cap - 1] = L'\0';
+        const wchar_t *sep = (added == 0) ? L"\n" : L" | ";
+        size_t need = wcslen(sep) + wcslen(item);
+        if (len + need + 4 >= cap) {
+            if (len + 4 < cap) wcscat(out, L" ...");
+            break;
+        }
+        wcscat(out, sep);
+        wcscat(out, item);
+        len += need;
+        added++;
+    }
 }
 
 static void tray_add_or_update(bool add) {
@@ -709,7 +730,11 @@ static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
     g_app.dpi = (override_dpi >= 72 && override_dpi <= 480)
                     ? override_dpi
                     : get_window_dpi_compat(g_app.hwnd_dock);
-    render_calc_dock_layout(&g_app.cfg, g_app.dpi, &g_app.dock_layout);
+    QuotaSnapshot snap_copy;
+    EnterCriticalSection(&g_app.cs);
+    snap_copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+    render_calc_dock_layout(&g_app.cfg, &snap_copy, g_app.dpi, &g_app.dock_layout);
 
     int x = g_app.cfg.pos_x;
     int y = g_app.cfg.pos_y;
@@ -1030,9 +1055,28 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
 
     /* Providers visibility submenu */
     HMENU m_prov = CreatePopupMenu();
-    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[PROV_CODEX]       ? MF_CHECKED : 0), CMD_VIS_CODEX,       L"Codex (OpenAI)");
-    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[PROV_ANTIGRAVITY] ? MF_CHECKED : 0), CMD_VIS_ANTIGRAVITY, L"反重力 (Antigravity)");
-    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[PROV_CLAUDE]      ? MF_CHECKED : 0), CMD_VIS_CLAUDE,      L"Claude (Anthropic)");
+    QuotaSnapshot snap_menu;
+    EnterCriticalSection(&g_app.cs);
+    snap_menu = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.hide_unauth ? MF_CHECKED : 0),
+                CMD_TOGGLE_HIDE_UNAUTH, L"自动隐藏未登录项");
+    AppendMenuW(m_prov, MF_SEPARATOR, 0, NULL);
+    for (int i = 0; i < PROV_COUNT; i++) {
+        wchar_t lbl[96];
+        const wchar_t *base = provider_menu_label((ProviderId)i);
+        ProviderState st = snap_menu.providers[i].state;
+        if (st == STATE_NO_AUTH) {
+            _snwprintf(lbl, 96, L"%ls  [未登录]", base);
+        } else if (st == STATE_OK) {
+            _snwprintf(lbl, 96, L"%ls  [已接入]", base);
+        } else {
+            wcsncpy(lbl, base, 95);
+        }
+        lbl[95] = L'\0';
+        AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[i] ? MF_CHECKED : 0),
+                    (UINT_PTR)(CMD_VIS_BASE + i), lbl);
+    }
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_prov, L"显示订阅项");
 
     /* Refresh interval submenu */
@@ -1226,18 +1270,10 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             }
             break;
         }
-        case CMD_VIS_CODEX:
-        case CMD_VIS_ANTIGRAVITY:
-        case CMD_VIS_CLAUDE: {
-            int idx = (cmd == CMD_VIS_CODEX) ? PROV_CODEX :
-                      (cmd == CMD_VIS_ANTIGRAVITY) ? PROV_ANTIGRAVITY : PROV_CLAUDE;
-            int cnt = (g_app.cfg.visible[0] ? 1 : 0) + (g_app.cfg.visible[1] ? 1 : 0) + (g_app.cfg.visible[2] ? 1 : 0);
-            if (!g_app.cfg.visible[idx] || cnt > 1) {
-                g_app.cfg.visible[idx] = !g_app.cfg.visible[idx];
-                need_save = need_relayout = true;
-            }
+        case CMD_TOGGLE_HIDE_UNAUTH:
+            g_app.cfg.hide_unauth = !g_app.cfg.hide_unauth;
+            need_save = need_relayout = true;
             break;
-        }
         case CMD_INTERVAL_60:
             g_app.cfg.refresh_secs = 60;  reset_refresh_timer(); need_save = true; break;
         case CMD_INTERVAL_120:
@@ -1261,6 +1297,17 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             DestroyWindow(g_app.hwnd_dock);
             break;
         default:
+            if (cmd >= CMD_VIS_BASE && cmd < CMD_VIS_BASE + PROV_COUNT) {
+                int idx = (int)(cmd - CMD_VIS_BASE);
+                int cnt = 0;
+                for (int i = 0; i < PROV_COUNT; i++) {
+                    if (g_app.cfg.visible[i]) cnt++;
+                }
+                if (!g_app.cfg.visible[idx] || cnt > 1) {
+                    g_app.cfg.visible[idx] = !g_app.cfg.visible[idx];
+                    need_save = need_relayout = true;
+                }
+            }
             break;
     }
 
@@ -1426,11 +1473,42 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             show_card_from_tray();
             return 0;
 
-        case WM_APP_QUOTA_READY:
-            if (!g_app.dock_hidden) repaint_dock();
-            if (g_app.card_visible) repaint_card();
+        case WM_APP_QUOTA_READY: {
+            /* If hide_unauth changed the set of displayed icons, smoothly relayout while keeping edge dock */
+            QuotaSnapshot snap_now;
+            EnterCriticalSection(&g_app.cs);
+            snap_now = g_app.snap;
+            LeaveCriticalSection(&g_app.cs);
+            ProviderId next_order[PROV_COUNT];
+            int next_cnt = quota_collect_shown_providers(&g_app.cfg, &snap_now, next_order);
+            bool order_changed = (next_cnt != g_app.dock_layout.visible_count);
+            for (int i = 0; !order_changed && i < next_cnt; i++) {
+                if (next_order[i] != g_app.dock_layout.order[i]) order_changed = true;
+            }
+            if (order_changed && !g_app.dragging) {
+                bool was_collapsed = g_app.dock_collapsed;
+                DockEdge saved_edge = g_app.collapsed_edge;
+                apply_dock_geometry(true, 0);
+                if (was_collapsed && saved_edge != EDGE_NONE && g_app.cfg.edge_hide_ms > 0) {
+                    int tw = 0, th = 0, tx = 0, ty = 0;
+                    render_calc_collapsed_size(saved_edge, g_app.dock_layout.visible_count, g_app.dpi, &tw, &th);
+                    calc_collapsed_tab_pos(saved_edge, g_app.expanded_x, g_app.expanded_y,
+                                           g_app.dock_layout.width, g_app.dock_layout.height,
+                                           tw, th, &tx, &ty);
+                    g_app.collapsed_edge = saved_edge;
+                    g_app.dock_collapsed = true;
+                    g_app.collapsed_w = tw;
+                    g_app.collapsed_h = th;
+                    POINT tab_dst = { tx, ty };
+                    if (!g_app.dock_hidden) repaint_dock_at(&tab_dst);
+                }
+            } else {
+                if (!g_app.dock_hidden) repaint_dock();
+                if (g_app.card_visible) repaint_card();
+            }
             tray_add_or_update(false);
             return 0;
+        }
 
         case WM_APP_TRAY: {
             UINT ev = LOWORD(lp);
@@ -1711,7 +1789,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         g_app.edge_anim_t = g_app.edge_anim_to;
                         if (g_app.edge_anim_to >= 0.99f) {
                             int tw = 0, th = 0, tx = 0, ty = 0;
-                            render_calc_collapsed_size(g_app.collapsed_edge, g_app.dpi, &tw, &th);
+                            render_calc_collapsed_size(g_app.collapsed_edge, g_app.dock_layout.visible_count, g_app.dpi, &tw, &th);
                             calc_collapsed_tab_pos(g_app.collapsed_edge,
                                                    g_app.expanded_x, g_app.expanded_y,
                                                    g_app.dock_layout.width, g_app.dock_layout.height,
@@ -1825,10 +1903,13 @@ static int run_cli_mode(int argc, LPWSTR *argv) {
     providers_fetch_all(&snap, true);
 
     double now_s = now_unix_secs();
-    const char *names[PROV_COUNT] = { "Codex", "Antigravity", "Claude" };
+    const char *names[PROV_COUNT] = {
+        "Codex", "Antigravity", "Claude", "Copilot", "DeepSeek",
+        "Grok", "Cursor", "OpenCode", "Kimi", "MiniMax"
+    };
     const char *states[4] = { "LOADING", "OK", "NO_AUTH", "ERROR" };
 
-    fprintf(out, "=== QuotaDock Live Fetch Check ===\n");
+    fprintf(out, "=== QuotaDock Live Fetch Check (10 Providers) ===\n");
     for (int i = 0; i < PROV_COUNT; i++) {
         const ProviderQuota *pq = &snap.providers[i];
         char *plan = wide_to_utf8(pq->plan_label);
@@ -1838,14 +1919,21 @@ static int run_cli_mode(int argc, LPWSTR *argv) {
                 names[i], states[pq->state], pq->http_status,
                 plan ? plan : "", src ? src : "", msg ? msg : "");
         free(plan); free(src); free(msg);
-        print_window_cli(out, "primary", &pq->primary, now_s);
-        print_window_cli(out, "secondary", &pq->secondary, now_s);
-        for (int g = 0; g < pq->group_count; g++) {
-            char *gn = wide_to_utf8(pq->groups[g].name);
-            fprintf(out, "    [Group: %s]\n", gn ? gn : "");
-            free(gn);
-            print_window_cli(out, "  5h", &pq->groups[g].primary, now_s);
-            print_window_cli(out, "  weekly", &pq->groups[g].secondary, now_s);
+        if (pq->is_balance_mode) {
+            char *bp = wide_to_utf8(pq->balance_primary);
+            char *bd = wide_to_utf8(pq->balance_detail);
+            fprintf(out, "    balance   : %s (%s)\n", bp ? bp : "", bd ? bd : "");
+            free(bp); free(bd);
+        } else {
+            print_window_cli(out, "primary", &pq->primary, now_s);
+            print_window_cli(out, "secondary", &pq->secondary, now_s);
+            for (int g = 0; g < pq->group_count; g++) {
+                char *gn = wide_to_utf8(pq->groups[g].name);
+                fprintf(out, "    [Group: %s]\n", gn ? gn : "");
+                free(gn);
+                print_window_cli(out, "  primary", &pq->groups[g].primary, now_s);
+                print_window_cli(out, "  secondary", &pq->groups[g].secondary, now_s);
+            }
         }
     }
 

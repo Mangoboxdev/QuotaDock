@@ -160,19 +160,11 @@ static REAL dock_scale(const AppConfig *cfg, UINT dpi) {
     return dpi_s * user_s;
 }
 
-void render_calc_dock_layout(const AppConfig *cfg, UINT dpi, DockLayout *out) {
+void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UINT dpi, DockLayout *out) {
     memset(out, 0, sizeof(*out));
     REAL s = dock_scale(cfg, dpi);
 
-    out->visible_count = 0;
-    for (int i = 0; i < PROV_COUNT; i++) {
-        if (cfg->visible[i]) {
-            out->order[out->visible_count++] = (ProviderId)i;
-        }
-    }
-    if (out->visible_count == 0) {
-        for (int i = 0; i < PROV_COUNT; i++) out->order[out->visible_count++] = (ProviderId)i;
-    }
+    out->visible_count = quota_collect_shown_providers(cfg, snap, out->order);
 
     int pad   = (int)lroundf(9.0f * s);
     out->pad  = pad;
@@ -221,15 +213,13 @@ void render_calc_dock_layout(const AppConfig *cfg, UINT dpi, DockLayout *out) {
     }
 }
 
-/* Draw either top arc (5h: left 198 deg -> right 342 deg, clockwise +144 deg)
-   or bottom arc (weekly: left 162 deg -> right 18 deg, counter-clockwise -144 deg).
-   Both arcs read naturally LEFT (0%) -> RIGHT (100%) and support exact 1% white-dot steps. */
-static void draw_split_arc_gauge(GpGraphics *g, const ThemePalette *pal,
-                                 REAL cx, REAL cy, REAL radius, REAL stroke_w,
-                                 const QuotaWindow *win, double now_secs,
-                                 bool show_pace, REAL scale, bool is_top) {
-    const REAL start_deg = is_top ? 198.0f : 162.0f;
-    const REAL full_sweep = is_top ? 144.0f : -144.0f;
+/* Draw a rounded progress arc with optional 1%-precision white pacing dot.
+   - Dual-window mode: top arc (198 deg, +144 deg) & bottom arc (162 deg, -144 deg)
+   - Single-window / balance mode: 330 deg ring with a 30 deg top notch (-75 deg, +330 deg) */
+static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
+                           REAL cx, REAL cy, REAL radius, REAL stroke_w,
+                           const QuotaWindow *win, double now_secs,
+                           bool show_pace, REAL scale, REAL start_deg, REAL full_sweep) {
     const REAL dia = radius * 2.0f;
 
     /* Background arc track */
@@ -256,14 +246,14 @@ static void draw_split_arc_gauge(GpGraphics *g, const ThemePalette *pal,
             GdipSetPenStartCap(arc_pen, LineCapRound);
             GdipSetPenEndCap(arc_pen, LineCapRound);
             REAL sweep = full_sweep * (REAL)(rem_exact / 100.0);
-            if (fabsf(sweep) < 1.2f) sweep = is_top ? 1.2f : -1.2f;
+            if (fabsf(sweep) < 1.2f) sweep = (full_sweep >= 0.0f) ? 1.2f : -1.2f;
             GdipDrawArc(g, arc_pen, cx - radius, cy - radius, dia, dia, start_deg, sweep);
             GdipDeletePen(arc_pen);
         }
     }
 
     /* Recommended-usage white pacing dot: quantized cleanly to 1% steps (0..100%)
-       with subpixel-accurate placement along the 144-degree arc. */
+       with subpixel-accurate placement along the arc. */
     if (show_pace) {
         double pace_raw = quota_pace_remaining_pct(win, now_secs);
         if (pace_raw >= 0.0) {
@@ -428,12 +418,18 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
 
         bool has_any = (pq->state == STATE_OK) && (pq->primary.valid || pq->secondary.valid);
         if (has_any) {
-            draw_split_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
-                                 pq->primary.valid ? &pq->primary : NULL,
-                                 now_secs, cfg->show_pace_dots, s, true);
-            draw_split_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
-                                 pq->secondary.valid ? &pq->secondary : NULL,
-                                 now_secs, cfg->show_pace_dots, s, false);
+            if (pq->primary.valid && pq->secondary.valid) {
+                /* Dual-window provider: top arc (5h / short) + bottom arc (weekly / long) */
+                draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
+                               &pq->primary, now_secs, cfg->show_pace_dots, s, 198.0f, 144.0f);
+                draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
+                               &pq->secondary, now_secs, cfg->show_pace_dots, s, 162.0f, -144.0f);
+            } else {
+                /* Single-window / balance provider: 330 deg gauge ring with a 30 deg top notch */
+                const QuotaWindow *single = pq->secondary.valid ? &pq->secondary : &pq->primary;
+                draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
+                               single, now_secs, cfg->show_pace_dots, s, -75.0f, 330.0f);
+            }
             svg_draw_provider_logo(g, pid, cx, cy, 15.8f * s, pal.logo_color);
         } else {
             draw_split_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, true);
@@ -506,10 +502,13 @@ void render_dock_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot 
     if (mem_dc) DeleteDC(mem_dc);
 }
 
-void render_calc_collapsed_size(DockEdge edge, UINT dpi, int *out_w, int *out_h) {
+void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int *out_w, int *out_h) {
     REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
+    if (visible_count < 1) visible_count = 1;
     int thin = (int)lroundf(14.0f * s);
-    int span = (int)lroundf(62.0f * s);
+    REAL base_span = 62.0f;
+    REAL need_span = (REAL)visible_count * 8.5f + 22.0f;
+    int span = (int)lroundf(((need_span > base_span) ? need_span : base_span) * s);
     if (edge == EDGE_TOP || edge == EDGE_BOTTOM) {
         if (out_w) *out_w = span;
         if (out_h) *out_h = thin;
@@ -536,14 +535,19 @@ static void draw_collapsed_tab_contents(GpGraphics *g, const AppConfig *cfg, con
     REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
     ThemePalette pal = get_palette(cfg->dark_theme, cfg->opacity);
 
-    /* Alpha=1 invisible hover trigger cushion over the entire 14x62 edge strip */
+    /* Alpha=1 invisible hover trigger cushion over the entire edge strip */
     GdipGraphicsClear(g, gdip_argb(1, 0, 0, 0));
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
     GdipSetCompositingQuality(g, CompositingQualityHighQuality);
 
+    int cnt = (layout && layout->visible_count > 0) ? layout->visible_count : 1;
     REAL thick = 6.0f * s;
-    REAL len   = 50.0f * s;
+    REAL min_len = 50.0f * s;
+    REAL need_len = ((REAL)cnt * 8.5f + 12.0f) * s;
+    REAL len = (need_len > min_len) ? need_len : min_len;
+    REAL max_len = (REAL)((edge == EDGE_TOP || edge == EDGE_BOTTOM) ? tab_w : tab_h) - 6.0f * s;
+    if (len > max_len) len = max_len;
     REAL inset = 1.0f * s;
     REAL px = 0, py = 0, pw = 0, ph = 0;
     bool horiz = (edge == EDGE_TOP || edge == EDGE_BOTTOM);
@@ -563,7 +567,6 @@ static void draw_collapsed_tab_contents(GpGraphics *g, const AppConfig *cfg, con
     stroke_round_rect(g, px + 0.5f, py + 0.5f, pw - 1.0f, ph - 1.0f, rad - 0.5f, 1.0f, pal.border_pill);
 
     /* Subtle colored status pips for each visible provider */
-    int cnt = (layout && layout->visible_count > 0) ? layout->visible_count : 1;
     REAL dot_r = 1.45f * s;
     REAL step  = 8.5f * s;
     REAL mcx   = px + pw * 0.5f;
@@ -625,26 +628,25 @@ void render_collapsed_dock_to_window(HWND hwnd, const AppConfig *cfg, const Quot
  * 2. POPUP DETAIL CARD (OpenBot .account-usage-popover)
  * ============================================================================ */
 
-static int collect_card_providers(const AppConfig *cfg, int focus_provider, ProviderId out[PROV_COUNT]) {
+static int collect_card_providers(const AppConfig *cfg, const QuotaSnapshot *snap,
+                                  int focus_provider, ProviderId out[PROV_COUNT]) {
     if (focus_provider >= 0 && focus_provider < PROV_COUNT) {
         out[0] = (ProviderId)focus_provider;
         return 1;
     }
-    int n = 0;
-    for (int i = 0; i < PROV_COUNT; i++) {
-        if (cfg->visible[i]) out[n++] = (ProviderId)i;
-    }
-    if (n == 0) {
-        for (int i = 0; i < PROV_COUNT; i++) out[n++] = (ProviderId)i;
-    }
-    return n;
+    return quota_collect_shown_providers(cfg, snap, out);
 }
 
 static int count_provider_card_height_1x(const ProviderQuota *pq) {
     /* Header row for provider */
     int h = 24;
-    if (pq->state != STATE_OK || (!pq->primary.valid && !pq->secondary.valid)) {
+    if (pq->state != STATE_OK || (!pq->is_balance_mode && !pq->primary.valid && !pq->secondary.valid)) {
         h += 22; /* Single status message line */
+        return h;
+    }
+    if (pq->is_balance_mode) {
+        h += 24; /* Main currency balance row */
+        if (pq->balance_detail[0]) h += 18;
         return h;
     }
     if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
@@ -663,21 +665,52 @@ static int count_provider_card_height_1x(const ProviderQuota *pq) {
     return h;
 }
 
+/* Split providers greedily into 2 visually balanced columns when overview has >= 5 items */
+static void split_card_columns(const QuotaSnapshot *snap, const ProviderId *list, int count,
+                               ProviderId col_l[PROV_COUNT], int *nl,
+                               ProviderId col_r[PROV_COUNT], int *nr,
+                               int *hl_out, int *hr_out) {
+    *nl = 0; *nr = 0;
+    int hl = 0, hr = 0;
+    for (int i = 0; i < count; i++) {
+        int ph = count_provider_card_height_1x(&snap->providers[list[i]]);
+        if (hl <= hr) {
+            if (*nl > 0) hl += 12;
+            col_l[(*nl)++] = list[i];
+            hl += ph;
+        } else {
+            if (*nr > 0) hr += 12;
+            col_r[(*nr)++] = list[i];
+            hr += ph;
+        }
+    }
+    if (hl_out) *hl_out = hl;
+    if (hr_out) *hr_out = hr;
+}
+
 void render_calc_card_layout(const AppConfig *cfg, const QuotaSnapshot *snap,
                              int focus_provider, UINT dpi, CardLayout *out) {
     memset(out, 0, sizeof(*out));
     REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
 
     ProviderId list[PROV_COUNT];
-    int count = collect_card_providers(cfg, focus_provider, list);
+    int count = collect_card_providers(cfg, snap, focus_provider, list);
+    bool two_col = (focus_provider < 0 && count >= 5);
 
     int shadow_pad = 10;
-    int card_w_1x  = 344;
+    int card_w_1x  = two_col ? 672 : 344;
     int inner_h_1x = 12 + 28 + 8; /* top pad + header + divider */
 
-    for (int i = 0; i < count; i++) {
-        inner_h_1x += count_provider_card_height_1x(&snap->providers[list[i]]);
-        if (i + 1 < count) inner_h_1x += 12; /* gap + subtle divider */
+    if (two_col) {
+        ProviderId col_l[PROV_COUNT], col_r[PROV_COUNT];
+        int nl = 0, nr = 0, hl = 0, hr = 0;
+        split_card_columns(snap, list, count, col_l, &nl, col_r, &nr, &hl, &hr);
+        inner_h_1x += (hl > hr) ? hl : hr;
+    } else {
+        for (int i = 0; i < count; i++) {
+            inner_h_1x += count_provider_card_height_1x(&snap->providers[list[i]]);
+            if (i + 1 < count) inner_h_1x += 12; /* gap + subtle divider */
+        }
     }
     inner_h_1x += 8 + 22 + 10; /* divider + legend footer + bottom pad */
 
@@ -773,10 +806,15 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
         }
     }
 
-    /* 3. Remaining percent */
-    wchar_t pct_buf[16];
-    _snwprintf(pct_buf, 16, L"%d%%", w->remaining_percent);
-    pct_buf[15] = L'\0';
+    /* 3. Remaining percent (or "不限量" when unlimited) */
+    wchar_t pct_buf[24];
+    if (w->extra[0] && wcscmp(w->extra, L"不限量") == 0) {
+        wcsncpy(pct_buf, L"不限量", 23);
+        pct_buf[23] = L'\0';
+    } else {
+        _snwprintf(pct_buf, 24, L"%d%%", w->remaining_percent);
+        pct_buf[23] = L'\0';
+    }
     ARGB pct_col = (tone == TONE_NEUTRAL) ? pal->text_primary : fill_col;
     draw_text_aligned(g, pct_buf, font_sm_bold, bar_x + bar_w + gap, y, pct_w, row_h, pct_col, StringAlignmentFar);
 
@@ -788,6 +826,97 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
         wcsncpy(rst_buf, L"满额", 31);
     }
     draw_text_aligned(g, rst_buf, font_sm, bar_x + bar_w + gap + pct_w + gap, y, rst_w, row_h, pal->text_muted, StringAlignmentFar);
+}
+
+static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const AppConfig *cfg,
+                                  GpFont *font_prov, GpFont *font_sm, GpFont *font_sm_bold, GpFont *font_xs,
+                                  const ProviderQuota *pq, double now_secs,
+                                  REAL col_x, REAL col_w, REAL y, REAL s) {
+    /* Provider header row */
+    svg_draw_provider_logo(g, pq->id, col_x + 8.0f * s, y + 11.0f * s, 14.5f * s,
+                           (pq->state == STATE_OK) ? pal->logo_color : pal->logo_muted);
+
+    const wchar_t *pname = provider_card_title(pq->id);
+    draw_text_aligned(g, pname, font_prov, col_x + 22.0f * s, y, col_w - 116.0f * s, 22.0f * s,
+                      pal->text_primary, StringAlignmentNear);
+
+    /* Right-side plan badge or state pill */
+    if (pq->state == STATE_OK && pq->plan_label[0]) {
+        const wchar_t *badge = pq->plan_label;
+        if (pq->id == PROV_ANTIGRAVITY && _wcsicmp(badge, L"Antigravity") == 0) {
+            badge = L"Google AI";
+        }
+        draw_text_aligned(g, badge, font_xs, col_x + col_w - 94.0f * s, y, 94.0f * s, 22.0f * s,
+                          pal->text_muted, StringAlignmentFar);
+    } else if (pq->state == STATE_NO_AUTH) {
+        draw_text_aligned(g, L"未登录", font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
+                          pal->text_muted, StringAlignmentFar);
+    } else if (pq->state == STATE_ERROR) {
+        draw_text_aligned(g, L"读取失败", font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
+                          pal->tone_critical, StringAlignmentFar);
+    } else if (pq->state == STATE_LOADING) {
+        draw_text_aligned(g, L"加载中", font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
+                          pal->text_muted, StringAlignmentFar);
+    }
+
+    y += 24.0f * s;
+
+    REAL sub_x = col_x + 22.0f * s;
+    REAL sub_w = col_w - 22.0f * s;
+
+    if (pq->state != STATE_OK || (!pq->is_balance_mode && !pq->primary.valid && !pq->secondary.valid)) {
+        const wchar_t *msg = pq->status_msg[0] ? pq->status_msg : L"暂无可用配额数据";
+        draw_text_aligned(g, msg, font_xs, sub_x, y, sub_w, 20.0f * s, pal->text_muted, StringAlignmentNear);
+        y += 22.0f * s;
+    } else if (pq->is_balance_mode) {
+        UsageTone tone = pq->secondary.valid ? quota_usage_tone(pq->secondary.remaining_percent) : TONE_NEUTRAL;
+        ARGB bal_col = tone_color(pal, tone);
+        draw_text_aligned(g, L"账户余额", font_sm, sub_x, y, 64.0f * s, 22.0f * s, pal->text_muted, StringAlignmentNear);
+        draw_text_aligned(g, pq->balance_primary, font_prov, sub_x + 68.0f * s, y, sub_w - 68.0f * s, 22.0f * s,
+                          bal_col, StringAlignmentFar);
+        y += 24.0f * s;
+        if (pq->balance_detail[0]) {
+            draw_text_aligned(g, pq->balance_detail, font_xs, sub_x, y, sub_w, 17.0f * s,
+                              pal->text_muted, StringAlignmentNear);
+            y += 18.0f * s;
+        }
+    } else if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
+        for (int gi = 0; gi < pq->group_count; gi++) {
+            const QuotaGroup *gr = &pq->groups[gi];
+            draw_text_aligned(g, gr->name, font_xs, sub_x, y, sub_w, 17.0f * s,
+                              pal->text_secondary, StringAlignmentNear);
+            y += 18.0f * s;
+            if (gr->primary.valid) {
+                draw_window_bar_row(g, pal, font_sm, font_sm_bold, &gr->primary, now_secs,
+                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+                y += 22.0f * s;
+            }
+            if (gr->secondary.valid) {
+                draw_window_bar_row(g, pal, font_sm, font_sm_bold, &gr->secondary, now_secs,
+                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+                y += 22.0f * s;
+            }
+        }
+    } else {
+        if (pq->primary.valid) {
+            draw_window_bar_row(g, pal, font_sm, font_sm_bold, &pq->primary, now_secs,
+                                cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+            y += 22.0f * s;
+        }
+        if (pq->secondary.valid) {
+            draw_window_bar_row(g, pal, font_sm, font_sm_bold, &pq->secondary, now_secs,
+                                cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+            y += 22.0f * s;
+        }
+        for (int gi = 0; gi < pq->group_count; gi++) {
+            if (pq->groups[gi].secondary.valid) {
+                draw_window_bar_row(g, pal, font_sm, font_sm_bold, &pq->groups[gi].secondary, now_secs,
+                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+                y += 22.0f * s;
+            }
+        }
+    }
+    return y;
 }
 
 static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaSnapshot *snap,
@@ -876,94 +1005,71 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
 
     /* ---- Provider Sections ---- */
     ProviderId list[PROV_COUNT];
-    int count = collect_card_providers(cfg, focus_provider, list);
+    int count = collect_card_providers(cfg, snap, focus_provider, list);
+    bool two_col = (focus_provider < 0 && count >= 5);
 
-    for (int i = 0; i < count; i++) {
-        const ProviderQuota *pq = &snap->providers[list[i]];
+    if (two_col) {
+        ProviderId col_l[PROV_COUNT], col_r[PROV_COUNT];
+        int nl = 0, nr = 0;
+        split_card_columns(snap, list, count, col_l, &nl, col_r, &nr, NULL, NULL);
 
-        /* Provider header row */
-        svg_draw_provider_logo(g, pq->id, ix + 8.0f * s, y + 11.0f * s, 14.5f * s,
-                               (pq->state == STATE_OK) ? pal.logo_color : pal.logo_muted);
+        REAL col_gap = 20.0f * s;
+        REAL col_w = (iw - col_gap) * 0.5f;
+        REAL lx = ix;
+        REAL rx = ix + col_w + col_gap;
+        REAL yl = y;
+        REAL yr = y;
 
-        const wchar_t *pname = pq->display_name;
-        if (pq->id == PROV_ANTIGRAVITY) pname = L"反重力 · Antigravity";
-
-        draw_text_aligned(g, pname, font_prov, ix + 22.0f * s, y, 165.0f * s, 22.0f * s,
-                          pal.text_primary, StringAlignmentNear);
-
-        /* Right-side plan badge or state pill */
-        if (pq->state == STATE_OK && pq->plan_label[0]) {
-            const wchar_t *badge = pq->plan_label;
-            if (pq->id == PROV_ANTIGRAVITY && _wcsicmp(badge, L"Antigravity") == 0) {
-                badge = L"Google AI";
-            }
-            draw_text_aligned(g, badge, font_xs, ix + iw - 92.0f * s, y, 92.0f * s, 22.0f * s,
-                              pal.text_muted, StringAlignmentFar);
-        } else if (pq->state == STATE_NO_AUTH) {
-            draw_text_aligned(g, L"未登录", font_xs, ix + iw - 70.0f * s, y, 70.0f * s, 22.0f * s,
-                              pal.text_muted, StringAlignmentFar);
-        } else if (pq->state == STATE_ERROR) {
-            draw_text_aligned(g, L"读取失败", font_xs, ix + iw - 70.0f * s, y, 70.0f * s, 22.0f * s,
-                              pal.tone_critical, StringAlignmentFar);
-        } else if (pq->state == STATE_LOADING) {
-            draw_text_aligned(g, L"加载中", font_xs, ix + iw - 70.0f * s, y, 70.0f * s, 22.0f * s,
-                              pal.text_muted, StringAlignmentFar);
-        }
-
-        y += 24.0f * s;
-
-        REAL sub_x = ix + 22.0f * s;
-        REAL sub_w = iw - 22.0f * s;
-
-        if (pq->state != STATE_OK || (!pq->primary.valid && !pq->secondary.valid)) {
-            const wchar_t *msg = pq->status_msg[0] ? pq->status_msg : L"暂无可用配额数据";
-            draw_text_aligned(g, msg, font_xs, sub_x, y, sub_w, 20.0f * s, pal.text_muted, StringAlignmentNear);
-            y += 22.0f * s;
-        } else if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
-            for (int gi = 0; gi < pq->group_count; gi++) {
-                const QuotaGroup *gr = &pq->groups[gi];
-                draw_text_aligned(g, gr->name, font_xs, sub_x, y, sub_w, 17.0f * s,
-                                  pal.text_secondary, StringAlignmentNear);
-                y += 18.0f * s;
-                if (gr->primary.valid) {
-                    draw_window_bar_row(g, &pal, font_sm, font_sm_bold, &gr->primary, now_secs,
-                                        cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                    y += 22.0f * s;
+        for (int i = 0; i < nl; i++) {
+            yl = draw_provider_section(g, &pal, cfg, font_prov, font_sm, font_sm_bold, font_xs,
+                                       &snap->providers[col_l[i]], now_secs, lx, col_w, yl, s);
+            if (i + 1 < nl) {
+                yl += 5.0f * s;
+                GpPen *dp = NULL;
+                if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
+                    GdipDrawLine(g, dp, lx, yl, lx + col_w, yl);
+                    GdipDeletePen(dp);
                 }
-                if (gr->secondary.valid) {
-                    draw_window_bar_row(g, &pal, font_sm, font_sm_bold, &gr->secondary, now_secs,
-                                        cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                    y += 22.0f * s;
-                }
-            }
-        } else {
-            if (pq->primary.valid) {
-                draw_window_bar_row(g, &pal, font_sm, font_sm_bold, &pq->primary, now_secs,
-                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                y += 22.0f * s;
-            }
-            if (pq->secondary.valid) {
-                draw_window_bar_row(g, &pal, font_sm, font_sm_bold, &pq->secondary, now_secs,
-                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                y += 22.0f * s;
-            }
-            for (int gi = 0; gi < pq->group_count; gi++) {
-                if (pq->groups[gi].secondary.valid) {
-                    draw_window_bar_row(g, &pal, font_sm, font_sm_bold, &pq->groups[gi].secondary, now_secs,
-                                        cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                    y += 22.0f * s;
-                }
+                yl += 7.0f * s;
             }
         }
-
-        if (i + 1 < count) {
-            y += 5.0f * s;
+        for (int i = 0; i < nr; i++) {
+            yr = draw_provider_section(g, &pal, cfg, font_prov, font_sm, font_sm_bold, font_xs,
+                                       &snap->providers[col_r[i]], now_secs, rx, col_w, yr, s);
+            if (i + 1 < nr) {
+                yr += 5.0f * s;
+                GpPen *dp = NULL;
+                if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
+                    GdipDrawLine(g, dp, rx, yr, rx + col_w, yr);
+                    GdipDeletePen(dp);
+                }
+                yr += 7.0f * s;
+            }
+        }
+        REAL end_y = (yl > yr) ? yl : yr;
+        /* Subtle vertical column divider */
+        {
+            REAL vx = ix + col_w + col_gap * 0.5f;
             GpPen *dp = NULL;
             if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-                GdipDrawLine(g, dp, ix, y, ix + iw, y);
+                GdipDrawLine(g, dp, vx, y, vx, end_y - 2.0f * s);
                 GdipDeletePen(dp);
             }
-            y += 7.0f * s;
+        }
+        y = end_y;
+    } else {
+        for (int i = 0; i < count; i++) {
+            y = draw_provider_section(g, &pal, cfg, font_prov, font_sm, font_sm_bold, font_xs,
+                                      &snap->providers[list[i]], now_secs, ix, iw, y, s);
+            if (i + 1 < count) {
+                y += 5.0f * s;
+                GpPen *dp = NULL;
+                if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
+                    GdipDrawLine(g, dp, ix, y, ix + iw, y);
+                    GdipDeletePen(dp);
+                }
+                y += 7.0f * s;
+            }
         }
     }
 
@@ -993,7 +1099,7 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
             GdipFillEllipse(g, (GpBrush *)dot, dcx - dr, dcy - dr, dr * 2.0f, dr * 2.0f);
             GdipDeleteBrush((GpBrush *)dot);
         }
-        draw_text_aligned(g, L"白点 = 匀速建议剩余线（上弧5小时 / 下弧每周）",
+        draw_text_aligned(g, L"白点 = 匀速建议剩余线（上弧短周期 / 下弧长周期）",
                           font_xs, ix + 13.0f * s, y, iw - 13.0f * s, 19.0f * s,
                           pal.text_muted, StringAlignmentNear);
     }
@@ -1087,7 +1193,7 @@ bool render_save_preview_pngs(const AppConfig *cfg, const QuotaSnapshot *snap, c
         c.dark_theme = true;
         c.horizontal = false;
         DockLayout dl;
-        render_calc_dock_layout(&c, dpi, &dl);
+        render_calc_dock_layout(&c, snap, dpi, &dl);
         BYTE *bits = (BYTE *)calloc((size_t)dl.width * dl.height * 4, 1);
         GpBitmap *bmp = NULL;
         GpGraphics *g = NULL;
@@ -1106,7 +1212,7 @@ bool render_save_preview_pngs(const AppConfig *cfg, const QuotaSnapshot *snap, c
 
         /* Also export collapsed edge tab preview */
         int tw = 0, th = 0;
-        render_calc_collapsed_size(EDGE_LEFT, dpi, &tw, &th);
+        render_calc_collapsed_size(EDGE_LEFT, dl.visible_count, dpi, &tw, &th);
         bits = (BYTE *)calloc((size_t)tw * th * 4, 1);
         if (bits && GdipCreateBitmapFromScan0(tw, th, tw * 4, PixelFormat32bppPARGB, bits, &bmp) == GDIP_OK) {
             if (GdipGetImageGraphicsContext((GpImage *)bmp, &g) == GDIP_OK) {
@@ -1142,7 +1248,7 @@ bool render_save_preview_pngs(const AppConfig *cfg, const QuotaSnapshot *snap, c
         c.dark_theme = false;
         c.horizontal = true;
         DockLayout dl;
-        render_calc_dock_layout(&c, dpi, &dl);
+        render_calc_dock_layout(&c, snap, dpi, &dl);
         BYTE *bits = (BYTE *)calloc((size_t)dl.width * dl.height * 4, 1);
         GpBitmap *bmp = NULL;
         GpGraphics *g = NULL;

@@ -22,6 +22,16 @@ bool     get_exe_path_w(wchar_t *out, size_t cap);
 /* Windows Credential Manager read (returns heap UTF-8 NUL-terminated string; caller frees) */
 char    *credman_read_utf8(const wchar_t *target);
 
+/* Enumerate Windows Credential Manager generic targets and read the first entry whose
+   target name contains `must_contain` (and optionally `also_contain`, case-insensitive).
+   Automatically decodes "go-keyring-base64:" wrapped credentials. Caller frees return. */
+char    *credman_find_utf8(const wchar_t *must_contain, const wchar_t *also_contain);
+
+/* Read a single UTF-8 TEXT column from a SQLite database file in read-only mode using
+   Windows 10/11 built-in winsqlite3.dll (zero external DLL dependency).
+   If bind1 != NULL, binds it to parameter ?1. Caller frees return. */
+char    *sqlite_query_text_w(const wchar_t *db_path, const char *sql, const char *bind1);
+
 /* Base64 decode (returns heap NUL-terminated buffer; caller frees) */
 char    *base64_decode_str(const char *b64, size_t *out_len);
 

@@ -16,7 +16,7 @@
 
 #define APP_NAME_W        L"QuotaDock"
 #define APP_TITLE_W       L"QuotaDock - 订阅配额浮窗"
-#define APP_VERSION_W     L"1.0.1"
+#define APP_VERSION_W     L"1.1.0"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160
@@ -24,10 +24,17 @@
 #define POS_UNSET         (-2147483647 - 1)
 
 typedef enum {
-    PROV_CODEX = 0,
+    PROV_CODEX       = 0,
     PROV_ANTIGRAVITY = 1,
-    PROV_CLAUDE = 2,
-    PROV_COUNT = 3
+    PROV_CLAUDE      = 2,
+    PROV_COPILOT     = 3,
+    PROV_DEEPSEEK    = 4,
+    PROV_GROK        = 5,
+    PROV_CURSOR      = 6,
+    PROV_OPENCODE    = 7,
+    PROV_KIMI        = 8,
+    PROV_MINIMAX     = 9,
+    PROV_COUNT       = 10
 } ProviderId;
 
 typedef enum {
@@ -40,15 +47,16 @@ typedef struct {
     bool   valid;
     double used_percent;       /* 0.0 .. 100.0 */
     int    remaining_percent;  /* 0 .. 100 (rounded 100 - used) */
-    int    duration_mins;      /* 300 (5h), 10080 (7d), or 0 if unknown */
+    int    duration_mins;      /* 300 (5h), 10080 (7d), 43200 (30d), or 0 if unknown */
     double resets_at;          /* Unix timestamp in seconds, 0 if unknown */
     wchar_t label[MAX_LABEL_LEN];
+    wchar_t extra[32];         /* Optional short tag e.g. "92/200" or "不限量" */
 } QuotaWindow;
 
 typedef struct {
     wchar_t     name[MAX_LABEL_LEN];
-    QuotaWindow primary;       /* Short window (5h) */
-    QuotaWindow secondary;     /* Long window (weekly / 7d) */
+    QuotaWindow primary;       /* Short window (5h / Auto) */
+    QuotaWindow secondary;     /* Long window (weekly / monthly / API) */
 } QuotaGroup;
 
 typedef enum {
@@ -67,14 +75,19 @@ typedef struct {
     wchar_t       source_hint[64];
 
     /* Primary summary windows shown on the split-arc gauge:
-       Top arc = primary (5h), Bottom arc = secondary (weekly) */
-    QuotaWindow   primary;     /* 5h */
-    QuotaWindow   secondary;   /* 7d */
+       Top arc = primary (5h / Auto), Bottom arc = secondary (weekly / monthly / API / health) */
+    QuotaWindow   primary;
+    QuotaWindow   secondary;
 
-    /* Optional model groups (e.g. Antigravity Gemini Models / Claude & GPT,
-       or Claude Sonnet/Opus breakdowns) */
+    /* Optional model/tier groups (e.g. Antigravity Gemini/Claude&GPT, Claude Sonnet/Opus,
+       Cursor total, OpenCode/Kimi tertiary monthly) */
     int           group_count;
     QuotaGroup    groups[MAX_GROUPS];
+
+    /* Optional wallet-balance mode (used by DeepSeek Harness / DeepSeek API) */
+    bool          is_balance_mode;
+    wchar_t       balance_primary[64]; /* e.g. "¥12.50" or "$5.00" */
+    wchar_t       balance_detail[96];  /* e.g. "充值 ¥10.00 · 赠送 ¥2.50" */
 
     time_t        last_updated;
     int           http_status;
@@ -91,20 +104,21 @@ typedef enum {
 } DockEdge;
 
 typedef struct {
-    int  pos_x;              /* POS_UNSET means auto-place near left edge */
-    int  pos_y;              /* POS_UNSET means auto-center vertically */
-    bool horizontal;         /* false = vertical rail; true = horizontal pill */
-    bool dark_theme;         /* true = dark; false = light */
-    bool always_on_top;      /* WS_EX_TOPMOST */
-    bool show_pace_dots;     /* White recommended-usage pacing dots */
-    bool lock_position;      /* Prevent accidental drag */
-    bool snap_edges;         /* Magnetic screen-edge snap */
-    int  edge_hide_ms;       /* 0 = disabled; 500..300000 ms to auto-collapse docked pill */
-    int  card_hide_ms;       /* 100..60000 ms to auto-hide detail card after leave (default 500) */
-    int  opacity;            /* 180..255 (default 246) */
-    int  refresh_secs;       /* Auto refresh interval in seconds (default 120) */
-    bool visible[PROV_COUNT];/* Per-provider visibility toggle */
-    int  ring_scale_pct;     /* 100 = default (38px ring), 85 / 100 / 120 */
+    int  pos_x;               /* POS_UNSET means auto-place near left edge */
+    int  pos_y;               /* POS_UNSET means auto-center vertically */
+    bool horizontal;          /* false = vertical rail; true = horizontal pill */
+    bool dark_theme;          /* true = dark; false = light */
+    bool always_on_top;       /* WS_EX_TOPMOST */
+    bool show_pace_dots;      /* White recommended-usage pacing dots */
+    bool lock_position;       /* Prevent accidental drag */
+    bool snap_edges;          /* Magnetic screen-edge snap */
+    bool hide_unauth;         /* Auto-hide STATE_NO_AUTH providers on dock & overview card */
+    int  edge_hide_ms;        /* 0 = disabled; 500..300000 ms to auto-collapse docked pill */
+    int  card_hide_ms;        /* 100..60000 ms to auto-hide detail card after leave (default 500) */
+    int  opacity;             /* 180..255 (default 246) */
+    int  refresh_secs;        /* Auto refresh interval in seconds (default 120) */
+    bool visible[PROV_COUNT]; /* Per-provider visibility toggle */
+    int  ring_scale_pct;      /* 100 = default (38px ring), 85 / 100 / 120 */
 } AppConfig;
 
 typedef struct {
@@ -112,6 +126,71 @@ typedef struct {
     bool          is_refreshing;
     time_t        last_refresh_all;
 } QuotaSnapshot;
+
+/* Static metadata helpers for provider keys, labels, and display titles */
+static inline const wchar_t *provider_ini_key(ProviderId id) {
+    switch (id) {
+        case PROV_CODEX:       return L"Codex";
+        case PROV_ANTIGRAVITY: return L"Antigravity";
+        case PROV_CLAUDE:      return L"Claude";
+        case PROV_COPILOT:     return L"Copilot";
+        case PROV_DEEPSEEK:    return L"DeepSeek";
+        case PROV_GROK:        return L"Grok";
+        case PROV_CURSOR:      return L"Cursor";
+        case PROV_OPENCODE:    return L"OpenCode";
+        case PROV_KIMI:        return L"Kimi";
+        case PROV_MINIMAX:     return L"MiniMax";
+        default:               return L"Unknown";
+    }
+}
+
+static inline const wchar_t *provider_short_name(ProviderId id) {
+    switch (id) {
+        case PROV_CODEX:       return L"Codex";
+        case PROV_ANTIGRAVITY: return L"反重力";
+        case PROV_CLAUDE:      return L"Claude";
+        case PROV_COPILOT:     return L"Copilot";
+        case PROV_DEEPSEEK:    return L"DeepSeek";
+        case PROV_GROK:        return L"Grok";
+        case PROV_CURSOR:      return L"Cursor";
+        case PROV_OPENCODE:    return L"OpenCode";
+        case PROV_KIMI:        return L"Kimi";
+        case PROV_MINIMAX:     return L"MiniMax";
+        default:               return L"?";
+    }
+}
+
+static inline const wchar_t *provider_card_title(ProviderId id) {
+    switch (id) {
+        case PROV_CODEX:       return L"Codex";
+        case PROV_ANTIGRAVITY: return L"反重力 · Antigravity";
+        case PROV_CLAUDE:      return L"Claude";
+        case PROV_COPILOT:     return L"GitHub Copilot";
+        case PROV_DEEPSEEK:    return L"DeepSeek";
+        case PROV_GROK:        return L"Grok";
+        case PROV_CURSOR:      return L"Cursor";
+        case PROV_OPENCODE:    return L"OpenCode Go";
+        case PROV_KIMI:        return L"Kimi Code";
+        case PROV_MINIMAX:     return L"MiniMax Code";
+        default:               return L"Unknown";
+    }
+}
+
+static inline const wchar_t *provider_menu_label(ProviderId id) {
+    switch (id) {
+        case PROV_CODEX:       return L"Codex (OpenAI)";
+        case PROV_ANTIGRAVITY: return L"反重力 (Antigravity)";
+        case PROV_CLAUDE:      return L"Claude (Anthropic)";
+        case PROV_COPILOT:     return L"GitHub Copilot";
+        case PROV_DEEPSEEK:    return L"DeepSeek (余额)";
+        case PROV_GROK:        return L"Grok (xAI)";
+        case PROV_CURSOR:      return L"Cursor";
+        case PROV_OPENCODE:    return L"OpenCode Go";
+        case PROV_KIMI:        return L"Kimi Code";
+        case PROV_MINIMAX:     return L"MiniMax Code";
+        default:               return L"Unknown";
+    }
+}
 
 /* Tone helper matching OpenBot account-usage-view.ts */
 static inline UsageTone quota_usage_tone(int remaining_percent) {
@@ -169,6 +248,33 @@ static inline void quota_merge_cached_secondary(ProviderQuota *dst,
     if (!dst->secondary.valid && quota_window_is_unexpired(prev_secondary, now_secs)) {
         dst->secondary = *prev_secondary;
     }
+}
+
+/* Collect providers currently shown on the dock / overview card, respecting both per-provider
+   visibility toggles and optional hide_unauth filtering (never returning 0 items). */
+static inline int quota_collect_shown_providers(const AppConfig *cfg, const QuotaSnapshot *snap,
+                                                ProviderId out[PROV_COUNT]) {
+    int n = 0;
+    if (cfg) {
+        for (int i = 0; i < PROV_COUNT; i++) {
+            if (!cfg->visible[i]) continue;
+            if (cfg->hide_unauth && snap && snap->providers[i].state == STATE_NO_AUTH) continue;
+            out[n++] = (ProviderId)i;
+        }
+        /* Fallback 1: if hide_unauth hid everything, show all user-checked providers */
+        if (n == 0) {
+            for (int i = 0; i < PROV_COUNT; i++) {
+                if (cfg->visible[i]) out[n++] = (ProviderId)i;
+            }
+        }
+    }
+    /* Fallback 2: never return an empty dock */
+    if (n == 0) {
+        out[n++] = PROV_CODEX;
+        out[n++] = PROV_ANTIGRAVITY;
+        out[n++] = PROV_CLAUDE;
+    }
+    return n;
 }
 
 #endif /* QUOTA_H */

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
+#include <wctype.h>
 #include <math.h>
 #include <time.h>
 
@@ -111,37 +112,186 @@ static bool looks_like_utf16le_ascii(const BYTE *buf, DWORD sz) {
     return pairs >= 2;
 }
 
+static char *cred_blob_to_utf8(const BYTE *blob, DWORD sz) {
+    if (!blob || sz == 0) return NULL;
+    char *out = NULL;
+    bool has_u16_bom = (sz >= 2 && (sz & 1) == 0 && blob[0] == 0xFF && blob[1] == 0xFE);
+    if (has_u16_bom || looks_like_utf16le_ascii(blob, sz)) {
+        if (has_u16_bom) { blob += 2; sz -= 2; }
+        size_t wlen = sz / 2;
+        wchar_t *tmp = (wchar_t *)malloc((wlen + 1) * sizeof(wchar_t));
+        if (tmp) {
+            memcpy(tmp, blob, wlen * 2);
+            tmp[wlen] = L'\0';
+            out = wide_to_utf8(tmp);
+            free(tmp);
+        }
+    } else {
+        out = (char *)malloc((size_t)sz + 1);
+        if (out) {
+            memcpy(out, blob, sz);
+            out[sz] = '\0';
+        }
+    }
+    return out;
+}
+
+static bool wcs_icontains(const wchar_t *haystack, const wchar_t *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = wcslen(needle);
+    for (const wchar_t *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && towlower(p[i]) == towlower(needle[i])) i++;
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static char *unwrap_go_keyring_base64(char *raw) {
+    if (!raw) return NULL;
+    const char *prefix = "go-keyring-base64:";
+    size_t plen = strlen(prefix);
+    if (strncmp(raw, prefix, plen) == 0) {
+        char *decoded = base64_decode_str(raw + plen, NULL);
+        free(raw);
+        return decoded;
+    }
+    return raw;
+}
+
 char *credman_read_utf8(const wchar_t *target) {
     if (!target || !*target) return NULL;
     PCREDENTIALW pcred = NULL;
     if (!CredReadW(target, CRED_TYPE_GENERIC, 0, &pcred) || !pcred) {
         return NULL;
     }
+    char *out = cred_blob_to_utf8(pcred->CredentialBlob, pcred->CredentialBlobSize);
+    CredFree(pcred);
+    return unwrap_go_keyring_base64(out);
+}
+
+char *credman_find_utf8(const wchar_t *must_contain, const wchar_t *also_contain) {
+    if (!must_contain || !*must_contain) return NULL;
+    DWORD count = 0;
+    PCREDENTIALW *creds = NULL;
+    if (!CredEnumerateW(NULL, 0, &count, &creds) || !creds) {
+        return NULL;
+    }
     char *out = NULL;
-    if (pcred->CredentialBlob && pcred->CredentialBlobSize > 0) {
-        const BYTE *blob = pcred->CredentialBlob;
-        DWORD sz = pcred->CredentialBlobSize;
-        bool has_u16_bom = (sz >= 2 && (sz & 1) == 0 && blob[0] == 0xFF && blob[1] == 0xFE);
-        if (has_u16_bom || looks_like_utf16le_ascii(blob, sz)) {
-            if (has_u16_bom) { blob += 2; sz -= 2; }
-            size_t wlen = sz / 2;
-            wchar_t *tmp = (wchar_t *)malloc((wlen + 1) * sizeof(wchar_t));
-            if (tmp) {
-                memcpy(tmp, blob, wlen * 2);
-                tmp[wlen] = L'\0';
-                out = wide_to_utf8(tmp);
-                free(tmp);
-            }
-        } else {
-            out = (char *)malloc((size_t)sz + 1);
-            if (out) {
-                memcpy(out, blob, sz);
-                out[sz] = '\0';
+    for (DWORD i = 0; i < count; i++) {
+        PCREDENTIALW c = creds[i];
+        if (!c || c->Type != CRED_TYPE_GENERIC || !c->TargetName) continue;
+        if (!wcs_icontains(c->TargetName, must_contain)) continue;
+        if (also_contain && *also_contain && !wcs_icontains(c->TargetName, also_contain)) continue;
+        char *val = cred_blob_to_utf8(c->CredentialBlob, c->CredentialBlobSize);
+        val = unwrap_go_keyring_base64(val);
+        if (val && *val) {
+            out = val;
+            break;
+        }
+        free(val);
+    }
+    CredFree(creds);
+    return out;
+}
+
+/* Minimal winsqlite3.dll dynamic bindings (built into Windows 10/11 System32) */
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+typedef int (WINAPI *sqlite3_open_v2_fn)(const char *, sqlite3 **, int, const char *);
+typedef int (WINAPI *sqlite3_close_v2_fn)(sqlite3 *);
+typedef int (WINAPI *sqlite3_busy_timeout_fn)(sqlite3 *, int);
+typedef int (WINAPI *sqlite3_prepare_v2_fn)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+typedef int (WINAPI *sqlite3_bind_text_fn)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+typedef int (WINAPI *sqlite3_step_fn)(sqlite3_stmt *);
+typedef const unsigned char *(WINAPI *sqlite3_column_text_fn)(sqlite3_stmt *, int);
+typedef int (WINAPI *sqlite3_column_bytes_fn)(sqlite3_stmt *, int);
+typedef int (WINAPI *sqlite3_finalize_fn)(sqlite3_stmt *);
+
+#define QD_SQLITE_OK            0
+#define QD_SQLITE_ROW           100
+#define QD_SQLITE_OPEN_READONLY 0x00000001
+#define QD_SQLITE_TRANSIENT     ((void (*)(void *))-1)
+
+typedef struct {
+    HMODULE                mod;
+    sqlite3_open_v2_fn     open_v2;
+    sqlite3_close_v2_fn    close_v2;
+    sqlite3_busy_timeout_fn busy_timeout;
+    sqlite3_prepare_v2_fn  prepare_v2;
+    sqlite3_bind_text_fn   bind_text;
+    sqlite3_step_fn        step;
+    sqlite3_column_text_fn column_text;
+    sqlite3_column_bytes_fn column_bytes;
+    sqlite3_finalize_fn    finalize;
+    bool                   loaded;
+} WinSqliteApi;
+
+static WinSqliteApi g_sql = {0};
+static INIT_ONCE    g_sql_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_winsqlite_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    HMODULE m = LoadLibraryExW(L"winsqlite3.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m) m = LoadLibraryW(L"winsqlite3.dll");
+    if (!m) return TRUE;
+    g_sql.mod          = m;
+    g_sql.open_v2      = (sqlite3_open_v2_fn)(void *)GetProcAddress(m, "sqlite3_open_v2");
+    g_sql.close_v2     = (sqlite3_close_v2_fn)(void *)GetProcAddress(m, "sqlite3_close_v2");
+    g_sql.busy_timeout = (sqlite3_busy_timeout_fn)(void *)GetProcAddress(m, "sqlite3_busy_timeout");
+    g_sql.prepare_v2   = (sqlite3_prepare_v2_fn)(void *)GetProcAddress(m, "sqlite3_prepare_v2");
+    g_sql.bind_text    = (sqlite3_bind_text_fn)(void *)GetProcAddress(m, "sqlite3_bind_text");
+    g_sql.step         = (sqlite3_step_fn)(void *)GetProcAddress(m, "sqlite3_step");
+    g_sql.column_text  = (sqlite3_column_text_fn)(void *)GetProcAddress(m, "sqlite3_column_text");
+    g_sql.column_bytes = (sqlite3_column_bytes_fn)(void *)GetProcAddress(m, "sqlite3_column_bytes");
+    g_sql.finalize     = (sqlite3_finalize_fn)(void *)GetProcAddress(m, "sqlite3_finalize");
+    g_sql.loaded = (g_sql.open_v2 && g_sql.close_v2 && g_sql.prepare_v2 &&
+                    g_sql.bind_text && g_sql.step && g_sql.column_text &&
+                    g_sql.column_bytes && g_sql.finalize);
+    return TRUE;
+}
+
+char *sqlite_query_text_w(const wchar_t *db_path, const char *sql, const char *bind1) {
+    if (!db_path || !*db_path || !sql || !*sql) return NULL;
+    if (GetFileAttributesW(db_path) == INVALID_FILE_ATTRIBUTES) return NULL;
+
+    InitOnceExecuteOnce(&g_sql_once, init_winsqlite_once, NULL, NULL);
+    if (!g_sql.loaded) return NULL;
+
+    char *path_u8 = wide_to_utf8(db_path);
+    if (!path_u8) return NULL;
+
+    sqlite3 *db = NULL;
+    int rc = g_sql.open_v2(path_u8, &db, QD_SQLITE_OPEN_READONLY, NULL);
+    free(path_u8);
+    if (rc != QD_SQLITE_OK || !db) {
+        if (db) g_sql.close_v2(db);
+        return NULL;
+    }
+    if (g_sql.busy_timeout) g_sql.busy_timeout(db, 200);
+
+    sqlite3_stmt *stmt = NULL;
+    char *result = NULL;
+    if (g_sql.prepare_v2(db, sql, -1, &stmt, NULL) == QD_SQLITE_OK && stmt) {
+        bool bind_ok = true;
+        if (bind1) {
+            bind_ok = (g_sql.bind_text(stmt, 1, bind1, -1, QD_SQLITE_TRANSIENT) == QD_SQLITE_OK);
+        }
+        if (bind_ok && g_sql.step(stmt) == QD_SQLITE_ROW) {
+            const unsigned char *txt = g_sql.column_text(stmt, 0);
+            int nbytes = g_sql.column_bytes(stmt, 0);
+            if (txt && nbytes > 0) {
+                result = (char *)malloc((size_t)nbytes + 1);
+                if (result) {
+                    memcpy(result, txt, (size_t)nbytes);
+                    result[nbytes] = '\0';
+                }
             }
         }
+        g_sql.finalize(stmt);
     }
-    CredFree(pcred);
-    return out;
+    g_sql.close_v2(db);
+    return result;
 }
 
 char *base64_decode_str(const char *b64, size_t *out_len) {
