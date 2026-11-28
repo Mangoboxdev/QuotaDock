@@ -53,6 +53,24 @@ static void set_window(QuotaWindow *w, double used_pct, int duration_mins, doubl
     }
 }
 
+/* Retry only transient network/TLS failures and 408/5xx responses; never retry 401/403/429. */
+static bool http_win_send_retry(const HttpRequest *req, HttpResponse *resp, int max_attempts) {
+    if (max_attempts < 1) max_attempts = 1;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        if (attempt > 0) Sleep(350);
+        bool ok = http_win_send(req, resp);
+        bool transient_http = ok && (resp->status_code == 408 ||
+                                     (resp->status_code >= 500 && resp->status_code < 600));
+        if (ok && !transient_http) return true;
+        if (attempt + 1 < max_attempts) {
+            http_response_free(resp);
+        } else {
+            return ok;
+        }
+    }
+    return false;
+}
+
 void providers_init_defaults(QuotaSnapshot *snap) {
     if (!snap) return;
     memset(snap, 0, sizeof(*snap));
@@ -197,7 +215,7 @@ void providers_fetch_codex(ProviderQuota *out, bool force) {
         .timeout_ms = 10000
     };
     HttpResponse resp;
-    bool ok = http_win_send(&req, &resp);
+    bool ok = http_win_send_retry(&req, &resp, 2);
     free(headers);
 
     if (!ok) {
@@ -323,11 +341,13 @@ static char *extract_agy_token_from_json(const char *raw, bool allow_expired) {
 
 static char *load_antigravity_access_token(void) {
     /* 1. Windows Credential Manager "gemini:antigravity" (Antigravity 2.x default) */
-    char *raw = credman_read_utf8(L"gemini:antigravity");
-    if (raw) {
-        char *tok = extract_agy_token_from_json(raw, false);
-        free(raw);
-        if (tok) return tok;
+    char *cred_raw = credman_read_utf8(L"gemini:antigravity");
+    if (cred_raw) {
+        char *tok = extract_agy_token_from_json(cred_raw, false);
+        if (tok) {
+            free(cred_raw);
+            return tok;
+        }
     }
 
     /* 2. OpenBot / Antigravity app-data token file */
@@ -336,11 +356,14 @@ static char *load_antigravity_access_token(void) {
         wchar_t p1[MAX_PATH * 2];
         _snwprintf(p1, MAX_PATH * 2, L"%ls\\.gemini\\antigravity\\antigravity-oauth-token", home);
         p1[MAX_PATH * 2 - 1] = L'\0';
-        raw = read_file_all_w(p1, 128 * 1024);
+        char *raw = read_file_all_w(p1, 128 * 1024);
         if (raw) {
             char *tok = extract_agy_token_from_json(raw, false);
             free(raw);
-            if (tok) return tok;
+            if (tok) {
+                free(cred_raw);
+                return tok;
+            }
         }
         /* 3. ~/.gemini/oauth_creds.json */
         _snwprintf(p1, MAX_PATH * 2, L"%ls\\.gemini\\oauth_creds.json", home);
@@ -349,13 +372,27 @@ static char *load_antigravity_access_token(void) {
         if (raw) {
             char *tok = extract_agy_token_from_json(raw, false);
             free(raw);
-            if (tok) return tok;
+            if (tok) {
+                free(cred_raw);
+                return tok;
+            }
         }
+    }
+
+    /* 4. Graceful fallback: try CredMan token even if just past local expiry clock (clock skew / grace window) */
+    if (cred_raw) {
+        char *tok = extract_agy_token_from_json(cred_raw, true);
+        free(cred_raw);
+        if (tok) return tok;
     }
     return NULL;
 }
 
-static bool fetch_antigravity_cloud(ProviderQuota *out) {
+static char   s_agy_cached_project[256] = {0};
+static char   s_agy_cached_tier[64]     = {0};
+static time_t s_agy_cached_at           = 0;
+
+static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
     char *access_token = load_antigravity_access_token();
     if (!access_token) return false;
 
@@ -375,102 +412,130 @@ static bool fetch_antigravity_cloud(ProviderQuota *out) {
     headers[hcap - 1] = L'\0';
     free(wtoken);
 
-    /* Step 1: loadCodeAssist -> get cloudaicompanionProject */
-    const char *body1 = "{}";
-    HttpRequest req1 = {
-        .method = L"POST",
-        .host = L"cloudcode-pa.googleapis.com",
-        .port = 443,
-        .use_tls = true,
-        .ignore_tls_err = false,
-        .bypass_proxy = false,
-        .path = L"/v1internal:loadCodeAssist",
-        .headers = headers,
-        .body = body1,
-        .body_len = 2,
-        .timeout_ms = 10000
-    };
-    HttpResponse resp1;
-    bool ok1 = http_win_send(&req1, &resp1);
-    if (!ok1 || resp1.status_code < 200 || resp1.status_code >= 300 || !resp1.body) {
-        out->http_status = resp1.status_code;
-        http_response_free(&resp1);
-        free(headers);
-        return false;
+    JsonVal *j2 = NULL;
+    double requested_at = 0.0;
+    char tier_buf[64] = {0};
+
+    /* Up to 2 passes: pass 0 may reuse cached cloudaicompanionProject (1 HTTPS call instead of 2);
+       if that fails, invalidate cache and run pass 1 starting from loadCodeAssist. */
+    for (int pass = 0; pass < 2; pass++) {
+        time_t now_t = time(NULL);
+        bool use_cache = (pass == 0 && !force && s_agy_cached_project[0] != '\0' &&
+                          s_agy_cached_at > 0 && (now_t - s_agy_cached_at) < 1800);
+        char project_buf[256] = {0};
+        tier_buf[0] = '\0';
+
+        if (use_cache) {
+            memcpy(project_buf, s_agy_cached_project, sizeof(project_buf));
+            project_buf[sizeof(project_buf) - 1] = '\0';
+            memcpy(tier_buf, s_agy_cached_tier, sizeof(tier_buf));
+            tier_buf[sizeof(tier_buf) - 1] = '\0';
+        } else {
+            const char *body1 = "{}";
+            HttpRequest req1 = {
+                .method = L"POST",
+                .host = L"cloudcode-pa.googleapis.com",
+                .port = 443,
+                .use_tls = true,
+                .ignore_tls_err = false,
+                .bypass_proxy = false,
+                .path = L"/v1internal:loadCodeAssist",
+                .headers = headers,
+                .body = body1,
+                .body_len = 2,
+                .timeout_ms = 12000
+            };
+            HttpResponse resp1;
+            bool ok1 = http_win_send_retry(&req1, &resp1, 2);
+            if (!ok1 || resp1.status_code < 200 || resp1.status_code >= 300 || !resp1.body) {
+                out->http_status = resp1.status_code;
+                http_response_free(&resp1);
+                break;
+            }
+
+            JsonVal *j1 = json_parse(resp1.body);
+            http_response_free(&resp1);
+            if (!j1) break;
+
+            const char *project = json_as_str(json_get(j1, "cloudaicompanionProject"));
+            const char *tier_name = json_as_str(json_get(json_get(j1, "currentTier"), "name"));
+            if (project && *project) {
+                snprintf(project_buf, sizeof(project_buf), "%s", project);
+                snprintf(s_agy_cached_project, sizeof(s_agy_cached_project), "%s", project);
+                s_agy_cached_at = now_t;
+            }
+            if (tier_name && *tier_name) {
+                snprintf(tier_buf, sizeof(tier_buf), "%s", tier_name);
+                snprintf(s_agy_cached_tier, sizeof(s_agy_cached_tier), "%s", tier_name);
+            } else {
+                s_agy_cached_tier[0] = '\0';
+            }
+            json_free(j1);
+
+            if (!project_buf[0]) break;
+        }
+
+        /* Step 2: retrieveUserQuotaSummary (JSON-escape project string safely) */
+        size_t plen = strlen(project_buf);
+        size_t b2cap = plen * 2 + 32;
+        char *body2 = (char *)malloc(b2cap);
+        if (!body2) break;
+        char *bp = body2;
+        memcpy(bp, "{\"project\":\"", 12); bp += 12;
+        for (size_t i = 0; i < plen; i++) {
+            unsigned char ch = (unsigned char)project_buf[i];
+            if (ch == '"' || ch == '\\') { *bp++ = '\\'; *bp++ = (char)ch; }
+            else if (ch >= 0x20) { *bp++ = (char)ch; }
+        }
+        memcpy(bp, "\"}", 3);
+
+        HttpRequest req2 = {
+            .method = L"POST",
+            .host = L"daily-cloudcode-pa.googleapis.com",
+            .port = 443,
+            .use_tls = true,
+            .ignore_tls_err = false,
+            .bypass_proxy = false,
+            .path = L"/v1internal:retrieveUserQuotaSummary",
+            .headers = headers,
+            .body = body2,
+            .body_len = strlen(body2),
+            .timeout_ms = 12000
+        };
+        HttpResponse resp2;
+        bool ok2 = http_win_send_retry(&req2, &resp2, 2);
+        free(body2);
+
+        if (ok2 && resp2.status_code >= 200 && resp2.status_code < 300 && resp2.body) {
+            requested_at = now_unix_secs();
+            j2 = json_parse(resp2.body);
+            http_response_free(&resp2);
+            if (j2 && json_len(json_get(j2, "groups")) > 0) {
+                break;
+            }
+            json_free(j2);
+            j2 = NULL;
+        } else {
+            out->http_status = resp2.status_code;
+            http_response_free(&resp2);
+        }
+
+        /* If the cached project failed (e.g. switched account), clear cache and retry via loadCodeAssist */
+        if (use_cache) {
+            s_agy_cached_project[0] = '\0';
+            s_agy_cached_at = 0;
+            continue;
+        }
+        break;
     }
 
-    JsonVal *j1 = json_parse(resp1.body);
-    http_response_free(&resp1);
-    if (!j1) { free(headers); return false; }
-
-    const char *project = json_as_str(json_get(j1, "cloudaicompanionProject"));
-    const char *tier_name = json_as_str(json_get(json_get(j1, "currentTier"), "name"));
-    char *project_dup = project ? _strdup(project) : NULL;
-    char *tier_dup    = tier_name ? _strdup(tier_name) : NULL;
-    json_free(j1);
-
-    if (!project_dup || !*project_dup) {
-        free(project_dup);
-        free(tier_dup);
-        free(headers);
-        return false;
-    }
-
-    /* Step 2: retrieveUserQuotaSummary (JSON-escape project string safely) */
-    size_t plen = strlen(project_dup);
-    size_t b2cap = plen * 2 + 32;
-    char *body2 = (char *)malloc(b2cap);
-    if (!body2) {
-        free(project_dup);
-        free(tier_dup);
-        free(headers);
-        return false;
-    }
-    char *bp = body2;
-    memcpy(bp, "{\"project\":\"", 12); bp += 12;
-    for (size_t i = 0; i < plen; i++) {
-        unsigned char ch = (unsigned char)project_dup[i];
-        if (ch == '"' || ch == '\\') { *bp++ = '\\'; *bp++ = (char)ch; }
-        else if (ch >= 0x20) { *bp++ = (char)ch; }
-    }
-    memcpy(bp, "\"}", 3);
-    free(project_dup);
-
-    HttpRequest req2 = {
-        .method = L"POST",
-        .host = L"daily-cloudcode-pa.googleapis.com",
-        .port = 443,
-        .use_tls = true,
-        .ignore_tls_err = false,
-        .bypass_proxy = false,
-        .path = L"/v1internal:retrieveUserQuotaSummary",
-        .headers = headers,
-        .body = body2,
-        .body_len = strlen(body2),
-        .timeout_ms = 10000
-    };
-    HttpResponse resp2;
-    bool ok2 = http_win_send(&req2, &resp2);
-    free(body2);
     free(headers);
-
-    if (!ok2 || resp2.status_code < 200 || resp2.status_code >= 300 || !resp2.body) {
-        out->http_status = resp2.status_code;
-        http_response_free(&resp2);
-        free(tier_dup);
-        return false;
-    }
-
-    double requested_at = now_unix_secs();
-    JsonVal *j2 = json_parse(resp2.body);
-    http_response_free(&resp2);
-    if (!j2) { free(tier_dup); return false; }
+    if (!j2) return false;
 
     const JsonVal *groups = json_get(j2, "groups");
     size_t n_groups = json_len(groups);
     if (n_groups == 0) {
         json_free(j2);
-        free(tier_dup);
         return false;
     }
 
@@ -567,10 +632,7 @@ static bool fetch_antigravity_cloud(ProviderQuota *out) {
     }
     json_free(j2);
 
-    if (gcount == 0) {
-        free(tier_dup);
-        return false;
-    }
+    if (gcount == 0) return false;
 
     int sel = (gemini_idx >= 0) ? gemini_idx : tightest_idx;
     out->primary = parsed[sel].primary;
@@ -578,12 +640,12 @@ static bool fetch_antigravity_cloud(ProviderQuota *out) {
     out->group_count = gcount;
     for (int i = 0; i < gcount; i++) out->groups[i] = parsed[i];
 
-    if (tier_dup && *tier_dup) {
-        utf8_to_wide_buf(tier_dup, out->plan_label, 64);
+    if (tier_buf[0] && _stricmp(tier_buf, "Antigravity") != 0) {
+        utf8_to_wide_buf(tier_buf, out->plan_label, 64);
     } else {
         wcsncpy(out->plan_label, L"Google AI", 63);
+        out->plan_label[63] = L'\0';
     }
-    free(tier_dup);
 
     out->http_status = 200;
     out->state = STATE_OK;
@@ -758,6 +820,16 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
         json_free(doc);
 
         if (has_gem || has_3p) {
+            /* Snapshot any existing unexpired weekly windows before updating local 5h data */
+            QuotaGroup prev_groups[MAX_GROUPS];
+            int prev_gcount = out->group_count;
+            if (prev_gcount < 0) prev_gcount = 0;
+            if (prev_gcount > MAX_GROUPS) prev_gcount = MAX_GROUPS;
+            if (prev_gcount > 0) {
+                memcpy(prev_groups, out->groups, (size_t)prev_gcount * sizeof(QuotaGroup));
+            }
+            QuotaWindow prev_secondary = out->secondary;
+
             out->group_count = 0;
             out->primary.valid = false;
             out->secondary.valid = false;
@@ -777,6 +849,7 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
                 set_window(&g->primary, 100.0 - p3_min * 100.0, 300, p3_reset, L"5小时");
                 if (!out->primary.valid) out->primary = g->primary;
             }
+            quota_merge_cached_secondary(out, prev_groups, prev_gcount, &prev_secondary, requested_at);
             out->state = STATE_OK;
             out->http_status = 200;
             out->last_updated = time(NULL);
@@ -791,9 +864,8 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
 }
 
 void providers_fetch_antigravity(ProviderQuota *out, bool force) {
-    (void)force;
     if (!out) return;
-    if (fetch_antigravity_cloud(out)) return;
+    if (fetch_antigravity_cloud(out, force)) return;
     if (fetch_antigravity_local_daemon(out)) return;
 
     if (out->state != STATE_OK) {
@@ -1008,7 +1080,7 @@ void providers_fetch_claude(ProviderQuota *out, bool force) {
         .timeout_ms = 10000
     };
     HttpResponse resp;
-    bool ok = http_win_send(&req, &resp);
+    bool ok = http_win_send_retry(&req, &resp, 2);
     free(headers);
 
     if (!ok) {

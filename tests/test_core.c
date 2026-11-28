@@ -124,6 +124,43 @@ int main(void) {
         DeleteFileW(ini);
     }
 
+    /* 7. Preserve unexpired weekly quota across local-daemon fallback; drop expired ones */
+    {
+        double now = 1795872600.0;
+        QuotaGroup prev_groups[2];
+        memset(prev_groups, 0, sizeof(prev_groups));
+        wcsncpy(prev_groups[0].name, L"Gemini 模型", MAX_LABEL_LEN - 1);
+        prev_groups[0].secondary.valid = true;
+        prev_groups[0].secondary.remaining_percent = 28;
+        prev_groups[0].secondary.used_percent = 72.0;
+        prev_groups[0].secondary.duration_mins = 10080;
+        prev_groups[0].secondary.resets_at = now + 4 * 86400.0;
+        wcsncpy(prev_groups[0].secondary.label, L"每周", MAX_LABEL_LEN - 1);
+
+        wcsncpy(prev_groups[1].name, L"Claude / GPT", MAX_LABEL_LEN - 1);
+        prev_groups[1].secondary.valid = true;
+        prev_groups[1].secondary.remaining_percent = 66;
+        prev_groups[1].secondary.used_percent = 34.0;
+        prev_groups[1].secondary.duration_mins = 10080;
+        prev_groups[1].secondary.resets_at = now - 60.0; /* already expired */
+        wcsncpy(prev_groups[1].secondary.label, L"每周", MAX_LABEL_LEN - 1);
+
+        ProviderQuota dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.group_count = 2;
+        wcsncpy(dst.groups[0].name, L"Gemini 模型", MAX_LABEL_LEN - 1);
+        dst.groups[0].primary.valid = true;
+        dst.groups[0].primary.remaining_percent = 73;
+        wcsncpy(dst.groups[1].name, L"Claude / GPT", MAX_LABEL_LEN - 1);
+        dst.groups[1].primary.valid = true;
+        dst.groups[1].primary.remaining_percent = 100;
+
+        quota_merge_cached_secondary(&dst, prev_groups, 2, &prev_groups[0].secondary, now);
+        CHECK(dst.groups[0].secondary.valid && dst.groups[0].secondary.remaining_percent == 28);
+        CHECK(!dst.groups[1].secondary.valid); /* expired weekly must not be kept */
+        CHECK(dst.secondary.valid && dst.secondary.remaining_percent == 28);
+    }
+
     printf("ALL UNIT TESTS PASSED\n");
     return 0;
 }
