@@ -27,21 +27,15 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-make
 
-      - name: Static analysis (-fanalyzer)
+      - name: Build QuotaDock.exe with static analysis
         shell: msys2 {0}
         run: |
-          gcc -std=c11 -O2 -fanalyzer -Wall -Wextra -Wshadow -Wformat=2 -Wstrict-prototypes -Wundef -Wnull-dereference -Wcast-qual -Wwrite-strings -Wlogical-op -Wduplicated-cond -Wduplicated-branches -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 -fsyntax-only src/main.c src/render.c src/svg_path.c src/providers.c src/http_win.c src/config.c src/util.c src/json_min.c
-
-      - name: Build QuotaDock.exe
-        shell: msys2 {0}
-        run: |
-          mingw32-make -j4
+          mingw32-make -j4 EXTRA_CFLAGS="-fanalyzer -Werror -Wunused-parameter -Wshadow -Wformat=2 -Wstrict-prototypes -Wundef -Wnull-dereference -Wcast-qual -Wwrite-strings -Wlogical-op -Wduplicated-cond -Wduplicated-branches"
 
       - name: Build and run unit tests
         shell: msys2 {0}
         run: |
-          gcc -std=c11 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests/test_core.c src/config.c src/json_min.c src/util.c src/svg_path.c -lgdiplus -ladvapi32 -lcrypt32 -lm -o build/test_core.exe
-          ./build/test_core.exe
+          mingw32-make test EXTRA_CFLAGS="-Werror"
 
       - name: Package portable release
         shell: pwsh

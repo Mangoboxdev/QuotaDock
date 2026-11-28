@@ -8,6 +8,7 @@ typedef struct {
     int        width;
     int        height;
     int        pad;                    /* Invisible shadow padding around visible pill */
+    REAL       scale;                  /* DPI and ring scale fitted to the monitor */
     int        visible_count;
     ProviderId order[PROV_COUNT];
     RECT       ring_rects[PROV_COUNT]; /* Hit-test rects in window pixel coords */
@@ -17,11 +18,13 @@ typedef struct {
 typedef struct {
     int  width;
     int  height;
+    REAL scale;            /* DPI scale fitted to the monitor */
     RECT refresh_btn_rect; /* Hit-test rect for manual refresh button inside card */
 } CardLayout;
 
-/* Compute pixel layout for main floating dock (snap is optional; used when hide_unauth is enabled) */
-void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UINT dpi, DockLayout *out);
+/* A zero available dimension leaves that axis unconstrained, e.g. for PNG previews. */
+void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UINT dpi,
+                             SIZE available, DockLayout *out);
 
 /* Render dock into a layered window using UpdateLayeredWindow.
    dst_pos (optional) atomically updates window position together with size & pixels (zero flicker).
@@ -39,11 +42,11 @@ void render_collapsed_dock_to_window(HWND hwnd, const AppConfig *cfg, const Quot
 
 /* Compute pixel layout for popup detail card (focus_provider = -1 means show all visible providers) */
 void render_calc_card_layout(const AppConfig *cfg, const QuotaSnapshot *snap,
-                             int focus_provider, UINT dpi, CardLayout *out);
+                             int focus_provider, UINT dpi, SIZE available, CardLayout *out);
 
 /* Render popup detail card into a layered window (dst_pos atomically updates position & size) */
 void render_card_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot *snap,
-                           int focus_provider, const CardLayout *layout, UINT dpi,
+                           int focus_provider, const CardLayout *layout,
                            bool hover_refresh, const POINT *dst_pos);
 
 /* Export preview PNG images (for visual verification during development) */

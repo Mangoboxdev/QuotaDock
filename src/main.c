@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
 #define IDI_APP_ICON 101
 
@@ -609,17 +610,15 @@ static void repaint_card(void) {
     copy = g_app.snap;
     LeaveCriticalSection(&g_app.cs);
 
-    render_calc_card_layout(&g_app.cfg, &copy, g_app.card_focus_prov, g_app.dpi, &g_app.card_layout);
-
     /* Position card smartly next to the dock without going off-screen */
     RECT drc;
-    GetWindowRect(g_app.hwnd_dock, &drc);
+    if (!GetWindowRect(g_app.hwnd_dock, &drc)) return;
     HMONITOR mon = MonitorFromRect(&drc, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi;
-    memset(&mi, 0, sizeof(mi));
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(mon, &mi);
+    MONITORINFO mi = {.cbSize = sizeof(mi)};
+    if (!GetMonitorInfoW(mon, &mi)) return;
     RECT wa = mi.rcWork;
+    SIZE available = {wa.right - wa.left, wa.bottom - wa.top};
+    render_calc_card_layout(&g_app.cfg, &copy, g_app.card_focus_prov, g_app.dpi, available, &g_app.card_layout);
 
     int cw = g_app.card_layout.width;
     int ch = g_app.card_layout.height;
@@ -669,7 +668,7 @@ static void repaint_card(void) {
 
     POINT card_dst = { cx, cy };
     render_card_to_window(g_app.hwnd_card, &g_app.cfg, &copy, g_app.card_focus_prov,
-                          &g_app.card_layout, g_app.dpi, g_app.hover_card_refresh, &card_dst);
+                          &g_app.card_layout, g_app.hover_card_refresh, &card_dst);
     SetWindowPos(g_app.hwnd_card, g_app.cfg.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
                  0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
@@ -706,13 +705,13 @@ static void hide_card(void) {
 
 static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
     bool was_collapsed = g_app.dock_collapsed;
+    RECT old_rc;
+    bool keep_position = preserve_pos && GetWindowRect(g_app.hwnd_dock, &old_rc);
     DockEdge prev_edge = EDGE_NONE;
-    if (preserve_pos && g_app.hwnd_dock && g_app.dock_layout.width > 0) {
+    if (keep_position && g_app.dock_layout.width > 0) {
         if (was_collapsed) {
             prev_edge = g_app.collapsed_edge;
         } else {
-            RECT old_rc;
-            GetWindowRect(g_app.hwnd_dock, &old_rc);
             prev_edge = detect_dock_edge(old_rc.left, old_rc.top,
                                          g_app.dock_layout.width, g_app.dock_layout.height);
         }
@@ -730,46 +729,52 @@ static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
     g_app.dpi = (override_dpi >= 72 && override_dpi <= 480)
                     ? override_dpi
                     : get_window_dpi_compat(g_app.hwnd_dock);
-    QuotaSnapshot snap_copy;
-    EnterCriticalSection(&g_app.cs);
-    snap_copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
-    render_calc_dock_layout(&g_app.cfg, &snap_copy, g_app.dpi, &g_app.dock_layout);
 
     int x = g_app.cfg.pos_x;
     int y = g_app.cfg.pos_y;
-    if (preserve_pos && g_app.hwnd_dock) {
+    HMONITOR monitor;
+    if (keep_position) {
         if (was_collapsed) {
             x = g_app.expanded_x;
             y = g_app.expanded_y;
         } else {
-            RECT rc;
-            GetWindowRect(g_app.hwnd_dock, &rc);
-            x = rc.left;
-            y = rc.top;
+            x = old_rc.left;
+            y = old_rc.top;
         }
-        /* Keep edge docking intact when dock resizes (e.g. layout/scale/provider toggle on right/bottom edge) */
-        if (prev_edge != EDGE_NONE && !g_app.dragging) {
-            POINT pt = { x + g_app.dock_layout.width / 2, y + g_app.dock_layout.height / 2 };
-            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi;
-            memset(&mi, 0, sizeof(mi));
-            mi.cbSize = sizeof(mi);
-            if (GetMonitorInfoW(mon, &mi)) {
-                RECT wa = mi.rcWork;
-                int pad = g_app.dock_layout.pad;
-                int edge_gap = (int)lroundf(3.0f * (g_app.dpi / 96.0f));
-                if (prev_edge == EDGE_LEFT)        x = wa.left + edge_gap - pad;
-                else if (prev_edge == EDGE_RIGHT)  x = wa.right - edge_gap - (g_app.dock_layout.width - pad);
-                else if (prev_edge == EDGE_TOP)    y = wa.top + edge_gap - pad;
-                else if (prev_edge == EDGE_BOTTOM) y = wa.bottom - edge_gap - (g_app.dock_layout.height - pad);
-            }
+        monitor = MonitorFromRect(&old_rc, MONITOR_DEFAULTTONEAREST);
+    } else {
+        POINT anchor = {0, 0};
+        if (x != POS_UNSET && y != POS_UNSET) {
+            /* The saved window origin may be just outside the monitor because of its shadow. */
+            int inset = (int)lroundf(14.0f * g_app.dpi / 96.0f);
+            anchor.x = (x <= INT_MAX - inset) ? x + inset : x;
+            anchor.y = (y <= INT_MAX - inset) ? y + inset : y;
         }
+        monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
     }
+    MONITORINFO mi = {.cbSize = sizeof(mi)};
+    bool have_work_area = GetMonitorInfoW(monitor, &mi) != 0;
+    RECT wa = mi.rcWork;
+    SIZE available = {wa.right - wa.left, wa.bottom - wa.top};
+
+    QuotaSnapshot snap_copy;
+    EnterCriticalSection(&g_app.cs);
+    snap_copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+    render_calc_dock_layout(&g_app.cfg, &snap_copy, g_app.dpi, available, &g_app.dock_layout);
+
+    /* Keep docked to the same monitor when layout, DPI or provider count changes. */
+    if (have_work_area && prev_edge != EDGE_NONE && !g_app.dragging) {
+        int pad = g_app.dock_layout.pad;
+        int edge_gap = (int)lroundf(3.0f * (g_app.dpi / 96.0f));
+        if (prev_edge == EDGE_LEFT)        x = wa.left + edge_gap - pad;
+        else if (prev_edge == EDGE_RIGHT)  x = wa.right - edge_gap - (g_app.dock_layout.width - pad);
+        else if (prev_edge == EDGE_TOP)    y = wa.top + edge_gap - pad;
+        else if (prev_edge == EDGE_BOTTOM) y = wa.bottom - edge_gap - (g_app.dock_layout.height - pad);
+    }
+
     if (x == POS_UNSET || y == POS_UNSET) {
-        /* Default placement: left edge of primary monitor work area, vertically centered */
-        RECT wa;
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        if (!have_work_area) SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
         int margin = (int)lroundf(3.0f * (g_app.dpi / 96.0f));
         x = wa.left + margin - g_app.dock_layout.pad;
         y = wa.top + ((wa.bottom - wa.top) - g_app.dock_layout.height) / 2;
@@ -1437,6 +1442,9 @@ static bool cursor_on_dock_or_card(void) {
 }
 
 static void finish_drag_and_snap(HWND hwnd) {
+    /* A release can land on a different work area at the same DPI, or complete
+       a drag that deferred the layout update from a background refresh. */
+    apply_dock_geometry(true, 0);
     RECT rc;
     GetWindowRect(hwnd, &rc);
     int nx = rc.left;
@@ -1937,23 +1945,26 @@ static int run_cli_mode(int argc, LPWSTR *argv) {
         }
     }
 
+    int result = 0;
     if (preview_dir) {
         ULONG_PTR token = 0;
         GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
+        bool saved = false;
         if (GdiplusStartup(&token, &gsi, NULL) == GDIP_OK) {
             svg_logos_init();
             CreateDirectoryW(preview_dir, NULL);
-            render_save_preview_pngs(&cfg, &snap, preview_dir);
+            saved = render_save_preview_pngs(&cfg, &snap, preview_dir);
             svg_logos_shutdown();
             GdiplusShutdown(token);
-            char *p_u8 = wide_to_utf8(preview_dir);
-            fprintf(out, "Preview PNGs written to: %s\n", p_u8 ? p_u8 : "");
-            free(p_u8);
         }
+        char *p_u8 = wide_to_utf8(preview_dir);
+        fprintf(out, "%s: %s\n", saved ? "Preview PNGs written to" : "Preview PNG export failed", p_u8 ? p_u8 : "");
+        free(p_u8);
+        if (!saved) result = 1;
     }
     fflush(out);
     if (log_file && out != stdout) fclose(out);
-    return 0;
+    return result;
 }
 
 /* ============================================================================

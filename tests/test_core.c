@@ -3,6 +3,7 @@
 #include "../src/json_min.h"
 #include "../src/util.h"
 #include "../src/svg_path.h"
+#include "../src/render.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +44,13 @@ int main(void) {
         CHECK(json_parse("-inf") == NULL);
         CHECK(json_parse("0x10") == NULL);
         CHECK(json_parse("{\"a\":1} trailing") == NULL);
+        CHECK(json_parse("\"bad\\qescape\"") == NULL);
+        CHECK(json_parse("\"raw\nnewline\"") == NULL);
+
+        v = json_parse("\"\\uD83D\\uDE00\\n\"");
+        CHECK(v != NULL);
+        CHECK(strcmp(json_as_str(v), "\xF0\x9F\x98\x80\n") == 0);
+        json_free(v);
     }
 
     /* 2. ISO-8601 UTC, lowercase 't', & colonless timezone offset tests */
@@ -94,6 +102,12 @@ int main(void) {
         CHECK(p1 != NULL);
         GdipDeletePath(p1);
         svg_logos_init();
+        AppConfig cfg;
+        config_init_defaults(&cfg);
+        QuotaSnapshot snap = {0};
+        wchar_t exe[MAX_PATH * 2];
+        CHECK(get_exe_path_w(exe, MAX_PATH * 2));
+        CHECK(!render_save_preview_pngs(&cfg, &snap, exe));
         svg_logos_shutdown();
         GdiplusShutdown(tok);
     }
@@ -114,6 +128,7 @@ int main(void) {
         saved.card_hide_ms = 1200;
         config_save(&saved);
 
+        config_load(NULL);
         config_load(&loaded);
         CHECK(loaded.pos_x == -1280);
         CHECK(loaded.pos_y == -240);
@@ -196,6 +211,49 @@ int main(void) {
         CHECK(cnt == PROV_COUNT - 1); /* all except MiniMax */
     }
 
-    printf("ALL UNIT TESTS PASSED\n");
+    /* 9. Keep the dock, full overview and refresh hit target inside a smaller work area at 200% DPI. */
+    {
+        AppConfig cfg;
+        config_init_defaults(&cfg);
+        QuotaSnapshot snap = {0};
+        for (int i = 0; i < PROV_COUNT; i++) {
+            cfg.visible[i] = true;
+            snap.providers[i].id = (ProviderId)i;
+            snap.providers[i].state = STATE_OK;
+            snap.providers[i].primary.valid = true;
+            snap.providers[i].secondary.valid = true;
+        }
+        ProviderQuota *ag = &snap.providers[PROV_ANTIGRAVITY];
+        ag->group_count = 2;
+        for (int i = 0; i < ag->group_count; i++) {
+            ag->groups[i].primary.valid = true;
+            ag->groups[i].secondary.valid = true;
+        }
+
+        const SIZE small = {1024, 728};
+        const SIZE large = {1920, 1440};
+        DockLayout dock;
+        render_calc_dock_layout(&cfg, &snap, 192, large, &dock);
+        CHECK(dock.scale == 2.0f && dock.height > small.cy);
+        render_calc_dock_layout(&cfg, &snap, 192, small, &dock);
+        CHECK(dock.visible_count == PROV_COUNT && dock.height <= small.cy);
+        CHECK(dock.ring_rects[PROV_COUNT - 1].bottom < dock.height - dock.pad);
+
+        cfg.horizontal = true;
+        cfg.ring_scale_pct = 120;
+        render_calc_dock_layout(&cfg, &snap, 192, small, &dock);
+        CHECK(dock.width <= small.cx);
+        CHECK(dock.ring_rects[PROV_COUNT - 1].right < dock.width - dock.pad);
+
+        CardLayout card;
+        render_calc_card_layout(&cfg, &snap, -1, 192, large, &card);
+        CHECK(card.scale == 2.0f && card.width > small.cx && card.height > small.cy);
+        render_calc_card_layout(&cfg, &snap, -1, 192, small, &card);
+        CHECK(card.width <= small.cx && card.height <= small.cy);
+        CHECK(card.refresh_btn_rect.left > 0 && card.refresh_btn_rect.right < card.width);
+        CHECK(card.refresh_btn_rect.top > 0 && card.refresh_btn_rect.bottom < card.height);
+    }
+
+    printf("ALL 9 UNIT TEST GROUPS PASSED\n");
     return 0;
 }

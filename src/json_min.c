@@ -111,11 +111,14 @@ static char *parse_string_raw(JsonParser *jp) {
                     break;
                 }
                 default:
-                    if (!buf_push(&buf, &len, &cap, e)) { free(buf); return NULL; }
-                    break;
+                    free(buf);
+                    return NULL;
             }
         } else {
-            if (!buf_push(&buf, &len, &cap, c)) { free(buf); return NULL; }
+            if ((unsigned char)c < 0x20 || !buf_push(&buf, &len, &cap, c)) {
+                free(buf);
+                return NULL;
+            }
         }
     }
     free(buf);

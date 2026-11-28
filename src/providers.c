@@ -991,12 +991,13 @@ static char *read_claude_credman_chunked(const wchar_t *base_target) {
         double n_d = 0, l_d = 0;
         if (m && json_as_num(json_get(m, "n"), &n_d) && json_as_num(json_get(m, "l"), &l_d)) {
             json_free(m);
-            if (n_d >= 1.0 && n_d <= 256.0 && l_d > 0.0 && l_d < 512.0 * 1024.0) {
+            if (n_d >= 1.0 && n_d <= 256.0 && floor(n_d) == n_d &&
+                l_d >= 1.0 && l_d < 512.0 * 1024.0 && floor(l_d) == l_d) {
                 int n = (int)n_d;
                 size_t expected_l = (size_t)l_d;
-                char *joined = (char *)malloc(expected_l + 64);
+                char *joined = NULL;
                 size_t pos = 0;
-                bool all_ok = (joined != NULL);
+                bool all_ok = true;
                 for (int i = 0; i < n && all_ok; i++) {
                     wchar_t part_t[256];
                     _snwprintf(part_t, 256, L"%ls#%d", base_target, i);
@@ -1004,7 +1005,12 @@ static char *read_claude_credman_chunked(const wchar_t *base_target) {
                     char *part = credman_read_utf8(part_t);
                     if (!part) { all_ok = false; break; }
                     size_t plen = strlen(part);
-                    if (plen <= expected_l + 32 - pos) {
+                    char *grown = NULL;
+                    if (plen <= expected_l - pos) {
+                        grown = (char *)realloc(joined, pos + plen + 1);
+                    }
+                    if (grown) {
+                        joined = grown;
                         memcpy(joined + pos, part, plen);
                         pos += plen;
                     } else {
@@ -1012,7 +1018,7 @@ static char *read_claude_credman_chunked(const wchar_t *base_target) {
                     }
                     free(part);
                 }
-                if (all_ok && pos == expected_l) {
+                if (all_ok && joined && pos == expected_l) {
                     joined[pos] = '\0';
                     char *decoded = base64_decode_str(joined, NULL);
                     free(joined);

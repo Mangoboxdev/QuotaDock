@@ -17,13 +17,13 @@
 
 ## 核心特性
 
-- **极简纯 C11、零第三方依赖**：单文件 `QuotaDock.exe` 仅约 **175 KB**，仅调用 Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager` 及系统内置 `winsqlite3.dll`，无需 .NET、Node.js 或 Electron。
+- 单文件 `QuotaDock.exe` 使用 C11、Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager` 和系统内置 `winsqlite3.dll`。
 - **10 大平台多线程并发拉取**：全部平台并行刷新（通常 2–3 秒完成），互不阻塞；支持右键菜单逐项勾选并默认开启「**自动隐藏未登录项**」，浮窗只显示你已接入的订阅。
-- **上下双圆弧 + 1% 精度建议用量白点**：
-  - **上弧**：短周期窗口（如 5 小时滚动窗口 / Cursor Auto 池）
-  - **下弧**：长周期窗口（如每周 / 月度高级请求 / Cursor API 池 / DeepSeek 余额健康度）
+- **额度仪表和 1% 精度建议用量白点**
+  - 双周期使用上下双弧。上弧显示短周期或 Cursor Auto 池，下弧显示长周期或 Cursor API 池。
+  - 单周期和余额使用 270° 油量仪表，左下 0%，经顶部到右下 100%。
   - **颜色提示**：剩余 `≥ 30%` 绿色（`#31CF76`）、`10%–29%` 橙色（`#FF9412`）、`< 10%` 红色（`#FD2F3B`）；DeepSeek 余额模式在详情卡片直接显示人民币/美元总余额与充值/赠送明细。
-  - **智能双列总览**：当总览卡片展示 5 个及以上平台时自动切换为双列网格，高分屏与 1080p 均不溢屏。
+  - 总览显示 5 个及以上平台时自动使用双列。浮窗和总览随显示器工作区调整大小。
 - **四边实时磁吸 & 贴边自动收起**：
   - 拖动靠近屏幕任意四边（含任务栏上沿）自动实时磁吸对齐可见胶囊边缘，支持多显示器（含副屏负坐标）与 Per-Monitor V2 高分屏缩放。
   - 支持在菜单中预设或**弹窗自定义秒数**：
@@ -73,8 +73,7 @@ mingw32-make -j4
 运行单元测试：
 
 ```powershell
-gcc -std=c11 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests/test_core.c src/config.c src/json_min.c src/util.c src/svg_path.c -lgdiplus -ladvapi32 -lcrypt32 -lm -o build/test_core.exe
-.\build\test_core.exe
+mingw32-make test
 ```
 
 ## License

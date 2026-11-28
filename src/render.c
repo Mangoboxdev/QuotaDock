@@ -154,62 +154,45 @@ static void draw_soft_shadow(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, REAL
  * 1. MAIN FLOATING DOCK LAYOUT & RENDERING
  * ============================================================================ */
 
-static REAL dock_scale(const AppConfig *cfg, UINT dpi) {
-    REAL dpi_s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
-    REAL user_s = (cfg && cfg->ring_scale_pct >= 80) ? ((REAL)cfg->ring_scale_pct / 100.0f) : 1.0f;
-    return dpi_s * user_s;
+static REAL fit_layout_scale(REAL scale, int width, int height, SIZE available) {
+    if (available.cx > 0) scale = fminf(scale, (REAL)available.cx / width);
+    if (available.cy > 0) scale = fminf(scale, (REAL)available.cy / height);
+    return scale;
 }
 
-void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UINT dpi, DockLayout *out) {
-    memset(out, 0, sizeof(*out));
-    REAL s = dock_scale(cfg, dpi);
+static RECT scale_rect(RECT rect, REAL scale) {
+    return (RECT){lroundf(rect.left * scale), lroundf(rect.top * scale),
+                  lroundf(rect.right * scale), lroundf(rect.bottom * scale)};
+}
 
+void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UINT dpi,
+                             SIZE available, DockLayout *out) {
+    memset(out, 0, sizeof(*out));
     out->visible_count = quota_collect_shown_providers(cfg, snap, out->order);
 
-    int pad   = (int)lroundf(9.0f * s);
-    out->pad  = pad;
-    int grip  = (int)lroundf(16.0f * s);
-    int cell  = (int)lroundf(42.0f * s);
-    int gap   = (int)lroundf(5.0f * s);
-    int tail  = (int)lroundf(8.0f * s);
-    int broad = (int)lroundf(52.0f * s);
-
+    const int pad = 9, grip = 16, cell = 42, gap = 5, tail = 8, broad = 52;
+    const bool horizontal = cfg->horizontal;
     int pill_len = grip + out->visible_count * cell + (out->visible_count - 1) * gap + tail;
+    int width = (horizontal ? pill_len : broad) + pad * 2;
+    int height = (horizontal ? broad : pill_len) + pad * 2;
+    REAL dpi_scale = (dpi > 0) ? (REAL)dpi / 96.0f : 1.0f;
+    REAL user_scale = (cfg->ring_scale_pct >= 80) ? (REAL)cfg->ring_scale_pct / 100.0f : 1.0f;
+    REAL s = fit_layout_scale(dpi_scale * user_scale, width, height, available);
+    out->scale = s;
+    out->width = (int)lroundf(width * s);
+    out->height = (int)lroundf(height * s);
+    out->pad = (int)lroundf(pad * s);
+    out->grip_rect = scale_rect((RECT){pad, pad,
+                                      pad + (horizontal ? grip : broad),
+                                      pad + (horizontal ? broad : grip)}, s);
 
-    if (!cfg->horizontal) {
-        out->width  = broad + pad * 2;
-        out->height = pill_len + pad * 2;
-        out->grip_rect.left   = pad;
-        out->grip_rect.top    = pad;
-        out->grip_rect.right  = pad + broad;
-        out->grip_rect.bottom = pad + grip;
-
-        int cx_off = pad + (broad - cell) / 2;
-        int cur_y  = pad + grip;
-        for (int i = 0; i < out->visible_count; i++) {
-            out->ring_rects[i].left   = cx_off;
-            out->ring_rects[i].top    = cur_y;
-            out->ring_rects[i].right  = cx_off + cell;
-            out->ring_rects[i].bottom = cur_y + cell;
-            cur_y += cell + gap;
-        }
-    } else {
-        out->width  = pill_len + pad * 2;
-        out->height = broad + pad * 2;
-        out->grip_rect.left   = pad;
-        out->grip_rect.top    = pad;
-        out->grip_rect.right  = pad + grip;
-        out->grip_rect.bottom = pad + broad;
-
-        int cy_off = pad + (broad - cell) / 2;
-        int cur_x  = pad + grip;
-        for (int i = 0; i < out->visible_count; i++) {
-            out->ring_rects[i].left   = cur_x;
-            out->ring_rects[i].top    = cy_off;
-            out->ring_rects[i].right  = cur_x + cell;
-            out->ring_rects[i].bottom = cy_off + cell;
-            cur_x += cell + gap;
-        }
+    int cross = pad + (broad - cell) / 2;
+    int offset = pad + grip;
+    for (int i = 0; i < out->visible_count; i++) {
+        int x = horizontal ? offset : cross;
+        int y = horizontal ? cross : offset;
+        out->ring_rects[i] = scale_rect((RECT){x, y, x + cell, y + cell}, s);
+        offset += cell + gap;
     }
 }
 
@@ -282,27 +265,19 @@ static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
     }
 }
 
-static void draw_split_dashed_arc(GpGraphics *g, ARGB color, REAL cx, REAL cy,
-                                  REAL radius, REAL stroke_w, bool is_top) {
+static void draw_dashed_arc(GpGraphics *g, ARGB color, REAL cx, REAL cy,
+                            REAL radius, REAL stroke_w, REAL start, REAL sweep, int segments) {
     GpPen *pen = NULL;
     if (GdipCreatePen1(color, stroke_w, UnitPixel, &pen) != GDIP_OK) return;
     GdipSetPenStartCap(pen, LineCapRound);
     GdipSetPenEndCap(pen, LineCapRound);
 
-    /* 4 evenly spaced rounded dash segments along the 144 deg top or bottom arc */
-    const int segs = 4;
-    const REAL seg_sweep = 20.0f;
-    const REAL total_span = 144.0f;
-    const REAL gap = (total_span - segs * seg_sweep) / (REAL)(segs - 1);
+    const REAL dash = copysignf(20.0f, sweep);
+    const REAL step = (sweep - dash) / (segments - 1);
     const REAL dia = radius * 2.0f;
 
-    for (int k = 0; k < segs; k++) {
-        REAL off = k * (seg_sweep + gap);
-        if (is_top) {
-            GdipDrawArc(g, pen, cx - radius, cy - radius, dia, dia, 198.0f + off, seg_sweep);
-        } else {
-            GdipDrawArc(g, pen, cx - radius, cy - radius, dia, dia, 162.0f - off, -seg_sweep);
-        }
+    for (int k = 0; k < segments; k++) {
+        GdipDrawArc(g, pen, cx - radius, cy - radius, dia, dia, start + k * step, dash);
     }
     GdipDeletePen(pen);
 }
@@ -310,7 +285,7 @@ static void draw_split_dashed_arc(GpGraphics *g, ARGB color, REAL cx, REAL cy,
 static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaSnapshot *snap,
                                const DockLayout *layout, UINT dpi, int hovered_slot, bool hover_grip,
                                DockEdge slide_edge, float slide_t, int edge_clip_px) {
-    REAL s = dock_scale(cfg, dpi);
+    REAL s = layout->scale;
     ThemePalette pal = get_palette(cfg->dark_theme, cfg->opacity);
     double now_secs = now_unix_secs();
 
@@ -392,7 +367,7 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
         }
     }
 
-    /* Draw each provider's split top/bottom arc button */
+    /* Draw each provider's single dial or split top/bottom arcs. */
     for (int i = 0; i < layout->visible_count; i++) {
         ProviderId pid = layout->order[i];
         const ProviderQuota *pq = &snap->providers[pid];
@@ -416,24 +391,31 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
         REAL arc_r  = 17.2f * s;
         REAL arc_sw = 3.0f * s;
 
-        bool has_any = (pq->state == STATE_OK) && (pq->primary.valid || pq->secondary.valid);
+        bool has_any = pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid);
+        /* Copilot can have two quota pools in the same monthly window. Keep the
+           premium pool on the dial and show the other pool in the details. */
+        bool single = pid == PROV_COPILOT || pid == PROV_DEEPSEEK || pid == PROV_GROK ||
+                      (has_any && !(pq->primary.valid && pq->secondary.valid));
         if (has_any) {
-            if (pq->primary.valid && pq->secondary.valid) {
+            if (single) {
+                const QuotaWindow *window = pq->secondary.valid ? &pq->secondary : &pq->primary;
+                draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw, window, now_secs,
+                               cfg->show_pace_dots && !pq->is_balance_mode, s, 135.0f, 270.0f);
+            } else {
                 /* Dual-window provider: top arc (5h / short) + bottom arc (weekly / long) */
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
                                &pq->primary, now_secs, cfg->show_pace_dots, s, 198.0f, 144.0f);
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
                                &pq->secondary, now_secs, cfg->show_pace_dots, s, 162.0f, -144.0f);
-            } else {
-                /* Single-window / balance provider: 270 deg automotive fuel-gauge dial (bottom-left 0% -> top -> bottom-right 100%) */
-                const QuotaWindow *single = pq->secondary.valid ? &pq->secondary : &pq->primary;
-                draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
-                               single, now_secs, cfg->show_pace_dots, s, 135.0f, 270.0f);
             }
             svg_draw_provider_logo(g, pid, cx, cy, 15.8f * s, pal.logo_color);
         } else {
-            draw_split_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, true);
-            draw_split_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, false);
+            if (single) {
+                draw_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, 135.0f, 270.0f, 7);
+            } else {
+                draw_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, 198.0f, 144.0f, 4);
+                draw_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, 162.0f, -144.0f, 4);
+            }
             svg_draw_provider_logo(g, pid, cx, cy, 15.8f * s, pal.logo_muted);
 
             /* Subtle corner badge for explicit network error */
@@ -689,7 +671,7 @@ static void split_card_columns(const QuotaSnapshot *snap, const ProviderId *list
 }
 
 void render_calc_card_layout(const AppConfig *cfg, const QuotaSnapshot *snap,
-                             int focus_provider, UINT dpi, CardLayout *out) {
+                             int focus_provider, UINT dpi, SIZE available, CardLayout *out) {
     memset(out, 0, sizeof(*out));
     REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
 
@@ -714,6 +696,8 @@ void render_calc_card_layout(const AppConfig *cfg, const QuotaSnapshot *snap,
     }
     inner_h_1x += 8 + 22 + 10; /* divider + legend footer + bottom pad */
 
+    s = fit_layout_scale(s, card_w_1x + shadow_pad * 2, inner_h_1x + shadow_pad * 2, available);
+    out->scale = s;
     out->width  = (int)lroundf((card_w_1x + shadow_pad * 2) * s);
     out->height = (int)lroundf((inner_h_1x + shadow_pad * 2) * s);
 
@@ -920,8 +904,8 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
 }
 
 static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaSnapshot *snap,
-                               int focus_provider, const CardLayout *layout, UINT dpi, bool hover_refresh) {
-    REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
+                               int focus_provider, const CardLayout *layout, bool hover_refresh) {
+    REAL s = layout->scale;
     ThemePalette pal = get_palette(cfg->dark_theme, cfg->opacity);
     double now_secs = now_unix_secs();
 
@@ -1113,7 +1097,7 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
 }
 
 void render_card_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot *snap,
-                           int focus_provider, const CardLayout *layout, UINT dpi,
+                           int focus_provider, const CardLayout *layout,
                            bool hover_refresh, const POINT *dst_pos) {
     if (!hwnd || !layout || layout->width <= 0 || layout->height <= 0) return;
 
@@ -1139,7 +1123,7 @@ void render_card_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot 
         if (GdipCreateBitmapFromScan0(layout->width, layout->height, layout->width * 4,
                                       PixelFormat32bppPARGB, (BYTE *)bits, &gpbmp) == GDIP_OK) {
             if (GdipGetImageGraphicsContext((GpImage *)gpbmp, &g) == GDIP_OK) {
-                draw_card_contents(g, cfg, snap, focus_provider, layout, dpi, hover_refresh);
+                draw_card_contents(g, cfg, snap, focus_provider, layout, hover_refresh);
                 GdipDeleteGraphics(g);
             }
             GdipDisposeImage((GpImage *)gpbmp);
@@ -1174,96 +1158,61 @@ static bool find_png_encoder_clsid(CLSID *out) {
     return found;
 }
 
-static bool save_bitmap_png(int w, int h, BYTE *bits, const wchar_t *filepath) {
-    CLSID clsid;
-    if (!find_png_encoder_clsid(&clsid)) return false;
+static GpBitmap *create_preview_bitmap(int width, int height, GpGraphics **graphics) {
     GpBitmap *bmp = NULL;
-    if (GdipCreateBitmapFromScan0(w, h, w * 4, PixelFormat32bppPARGB, bits, &bmp) != GDIP_OK) return false;
-    GpStatus st = GdipSaveImageToFile((GpImage *)bmp, filepath, &clsid, NULL);
+    if (GdipCreateBitmapFromScan0(width, height, 0, PixelFormat32bppPARGB, NULL, &bmp) != GDIP_OK) return NULL;
+    if (GdipGetImageGraphicsContext((GpImage *)bmp, graphics) == GDIP_OK) return bmp;
     GdipDisposeImage((GpImage *)bmp);
-    return st == GDIP_OK;
+    return NULL;
+}
+
+static bool save_preview_bitmap(GpBitmap *bitmap, GpGraphics *graphics, const CLSID *encoder,
+                                const wchar_t *dir, const wchar_t *filename) {
+    GdipDeleteGraphics(graphics);
+    wchar_t path[MAX_PATH * 2];
+    int n = _snwprintf(path, MAX_PATH * 2, L"%ls\\%ls", dir, filename);
+    bool saved = n >= 0 && n < MAX_PATH * 2 &&
+                 GdipSaveImageToFile((GpImage *)bitmap, path, encoder, NULL) == GDIP_OK;
+    GdipDisposeImage((GpImage *)bitmap);
+    return saved;
 }
 
 bool render_save_preview_pngs(const AppConfig *cfg, const QuotaSnapshot *snap, const wchar_t *out_dir) {
-    UINT dpi = 192; /* 2x Retina preview for crisp inspection */
+    const UINT dpi = 192;
+    const SIZE unconstrained = {0, 0};
+    CLSID encoder;
+    if (!find_png_encoder_clsid(&encoder)) return false;
 
-    /* 1. Dark vertical dock + full card */
-    {
-        AppConfig c = *cfg;
-        c.dark_theme = true;
-        c.horizontal = false;
-        DockLayout dl;
-        render_calc_dock_layout(&c, snap, dpi, &dl);
-        BYTE *bits = (BYTE *)calloc((size_t)dl.width * dl.height * 4, 1);
-        GpBitmap *bmp = NULL;
-        GpGraphics *g = NULL;
-        if (bits && GdipCreateBitmapFromScan0(dl.width, dl.height, dl.width * 4, PixelFormat32bppPARGB, bits, &bmp) == GDIP_OK) {
-            if (GdipGetImageGraphicsContext((GpImage *)bmp, &g) == GDIP_OK) {
-                draw_dock_contents(g, &c, snap, &dl, dpi, 0, false, EDGE_NONE, 0.0f, 0);
-                GdipDeleteGraphics(g);
-            }
-            GdipDisposeImage((GpImage *)bmp);
-        }
-        wchar_t path[MAX_PATH * 2];
-        _snwprintf(path, MAX_PATH * 2, L"%ls\\preview_dock_dark.png", out_dir);
-        path[MAX_PATH * 2 - 1] = L'\0';
-        if (bits) save_bitmap_png(dl.width, dl.height, bits, path);
-        free(bits);
+    AppConfig preview = *cfg;
+    preview.dark_theme = true;
+    preview.horizontal = false;
+    DockLayout dock;
+    render_calc_dock_layout(&preview, snap, dpi, unconstrained, &dock);
+    GpGraphics *graphics = NULL;
+    GpBitmap *bitmap = create_preview_bitmap(dock.width, dock.height, &graphics);
+    if (!bitmap) return false;
+    draw_dock_contents(graphics, &preview, snap, &dock, dpi, 0, false, EDGE_NONE, 0.0f, 0);
+    if (!save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_dock_dark.png")) return false;
 
-        /* Also export collapsed edge tab preview */
-        int tw = 0, th = 0;
-        render_calc_collapsed_size(EDGE_LEFT, dl.visible_count, dpi, &tw, &th);
-        bits = (BYTE *)calloc((size_t)tw * th * 4, 1);
-        if (bits && GdipCreateBitmapFromScan0(tw, th, tw * 4, PixelFormat32bppPARGB, bits, &bmp) == GDIP_OK) {
-            if (GdipGetImageGraphicsContext((GpImage *)bmp, &g) == GDIP_OK) {
-                draw_collapsed_tab_contents(g, &c, snap, &dl, EDGE_LEFT, dpi, tw, th);
-                GdipDeleteGraphics(g);
-            }
-            GdipDisposeImage((GpImage *)bmp);
-        }
-        _snwprintf(path, MAX_PATH * 2, L"%ls\\preview_collapsed_edge.png", out_dir);
-        path[MAX_PATH * 2 - 1] = L'\0';
-        if (bits) save_bitmap_png(tw, th, bits, path);
-        free(bits);
+    int tab_w, tab_h;
+    render_calc_collapsed_size(EDGE_LEFT, dock.visible_count, dpi, &tab_w, &tab_h);
+    bitmap = create_preview_bitmap(tab_w, tab_h, &graphics);
+    if (!bitmap) return false;
+    draw_collapsed_tab_contents(graphics, &preview, snap, &dock, EDGE_LEFT, dpi, tab_w, tab_h);
+    if (!save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_collapsed_edge.png")) return false;
 
-        CardLayout cl;
-        render_calc_card_layout(&c, snap, -1, dpi, &cl);
-        bits = (BYTE *)calloc((size_t)cl.width * cl.height * 4, 1);
-        if (bits && GdipCreateBitmapFromScan0(cl.width, cl.height, cl.width * 4, PixelFormat32bppPARGB, bits, &bmp) == GDIP_OK) {
-            if (GdipGetImageGraphicsContext((GpImage *)bmp, &g) == GDIP_OK) {
-                draw_card_contents(g, &c, snap, -1, &cl, dpi, false);
-                GdipDeleteGraphics(g);
-            }
-            GdipDisposeImage((GpImage *)bmp);
-        }
-        _snwprintf(path, MAX_PATH * 2, L"%ls\\preview_card_dark.png", out_dir);
-        path[MAX_PATH * 2 - 1] = L'\0';
-        if (bits) save_bitmap_png(cl.width, cl.height, bits, path);
-        free(bits);
-    }
+    CardLayout card;
+    render_calc_card_layout(&preview, snap, -1, dpi, unconstrained, &card);
+    bitmap = create_preview_bitmap(card.width, card.height, &graphics);
+    if (!bitmap) return false;
+    draw_card_contents(graphics, &preview, snap, -1, &card, false);
+    if (!save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_card_dark.png")) return false;
 
-    /* 2. Light horizontal dock */
-    {
-        AppConfig c = *cfg;
-        c.dark_theme = false;
-        c.horizontal = true;
-        DockLayout dl;
-        render_calc_dock_layout(&c, snap, dpi, &dl);
-        BYTE *bits = (BYTE *)calloc((size_t)dl.width * dl.height * 4, 1);
-        GpBitmap *bmp = NULL;
-        GpGraphics *g = NULL;
-        if (bits && GdipCreateBitmapFromScan0(dl.width, dl.height, dl.width * 4, PixelFormat32bppPARGB, bits, &bmp) == GDIP_OK) {
-            if (GdipGetImageGraphicsContext((GpImage *)bmp, &g) == GDIP_OK) {
-                draw_dock_contents(g, &c, snap, &dl, dpi, 1, false, EDGE_NONE, 0.0f, 0);
-                GdipDeleteGraphics(g);
-            }
-            GdipDisposeImage((GpImage *)bmp);
-        }
-        wchar_t path[MAX_PATH * 2];
-        _snwprintf(path, MAX_PATH * 2, L"%ls\\preview_dock_light_h.png", out_dir);
-        path[MAX_PATH * 2 - 1] = L'\0';
-        if (bits) save_bitmap_png(dl.width, dl.height, bits, path);
-        free(bits);
-    }
-    return true;
+    preview.dark_theme = false;
+    preview.horizontal = true;
+    render_calc_dock_layout(&preview, snap, dpi, unconstrained, &dock);
+    bitmap = create_preview_bitmap(dock.width, dock.height, &graphics);
+    if (!bitmap) return false;
+    draw_dock_contents(graphics, &preview, snap, &dock, dpi, 1, false, EDGE_NONE, 0.0f, 0);
+    return save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_dock_light_h.png");
 }

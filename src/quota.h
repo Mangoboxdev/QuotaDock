@@ -16,7 +16,7 @@
 
 #define APP_NAME_W        L"QuotaDock"
 #define APP_TITLE_W       L"QuotaDock - 订阅配额浮窗"
-#define APP_VERSION_W     L"1.1.0"
+#define APP_VERSION_W     L"1.1.1"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160

@@ -95,6 +95,7 @@ static int read_signed_int_ini(const wchar_t *sec, const wchar_t *key, int def_v
 }
 
 void config_load(AppConfig *cfg) {
+    if (!cfg) return;
     config_init_defaults(cfg);
     wchar_t ini[MAX_PATH * 2] = {0};
     config_get_ini_path(ini, MAX_PATH * 2);
