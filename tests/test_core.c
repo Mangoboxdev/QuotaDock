@@ -1,0 +1,129 @@
+#include "../src/quota.h"
+#include "../src/config.h"
+#include "../src/json_min.h"
+#include "../src/util.h"
+#include "../src/svg_path.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <assert.h>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+int main(void) {
+    /* 1. JSON parser valid + malformed + Unicode surrogate + strict number tests */
+    {
+        JsonVal *v = json_parse("\xEF\xBB\xBF{\"a\":42.5,\"b\":\"hi\\u4E2D\\u6587\",\"c\":[true,false,null]}");
+        CHECK(v != NULL);
+        double num = 0;
+        CHECK(json_as_num(json_get(v, "a"), &num) && fabs(num - 42.5) < 1e-9);
+        const char *s = json_as_str(json_get(v, "b"));
+        CHECK(s != NULL && strstr(s, "hi") == s);
+        const JsonVal *arr = json_get(v, "c");
+        CHECK(json_len(arr) == 3);
+        bool b = false;
+        CHECK(json_as_bool(json_at(arr, 0), &b) && b == true);
+        CHECK(json_as_bool(json_at(arr, 1), &b) && b == false);
+        json_free(v);
+
+        /* Deeply nested / malformed / non-RFC8259 JSON must be rejected */
+        char deep[512];
+        memset(deep, '[', 200);
+        memset(deep + 200, ']', 200);
+        deep[400] = '\0';
+        CHECK(json_parse(deep) == NULL);
+        CHECK(json_parse("{\"unterminated") == NULL);
+        CHECK(json_parse("") == NULL);
+        CHECK(json_parse("-inf") == NULL);
+        CHECK(json_parse("0x10") == NULL);
+        CHECK(json_parse("{\"a\":1} trailing") == NULL);
+    }
+
+    /* 2. ISO-8601 UTC, lowercase 't', & colonless timezone offset tests */
+    {
+        double t_utc  = parse_iso8601_utc("2026-11-28T12:00:00Z");
+        double t_low  = parse_iso8601_utc("2026-11-28t12:00:00z");
+        double t_p8   = parse_iso8601_utc("2026-11-28T20:00:00+08:00");
+        double t_p530 = parse_iso8601_utc("2026-11-28T17:30:00+0530");
+        double t_m430 = parse_iso8601_utc("2026-11-28T07:30:00-0430");
+        CHECK(t_utc > 0.0);
+        CHECK(fabs(t_utc - t_low) < 0.01);
+        CHECK(fabs(t_utc - t_p8) < 0.01);
+        CHECK(fabs(t_utc - t_p530) < 0.01);
+        CHECK(fabs(t_utc - t_m430) < 0.01);
+        CHECK(parse_iso8601_utc("not-a-date") == 0.0);
+    }
+
+    /* 3. Countdown formatting including huge future value (no int overflow) */
+    {
+        wchar_t buf[64];
+        format_reset_countdown(1000.0 + 3 * 3600 + 25 * 60, 1000.0, buf, 64);
+        CHECK(wcscmp(buf, L"3时25分") == 0);
+        format_reset_countdown(1000.0 + 1e12, 1000.0, buf, 64);
+        CHECK(wcscmp(buf, L"长期有效") == 0);
+        format_reset_countdown(900.0, 1000.0, buf, 64);
+        CHECK(wcscmp(buf, L"即将重置") == 0);
+    }
+
+    /* 4. Pace 1% precision tests across 1%..100% */
+    {
+        QuotaWindow w = {0};
+        w.valid = true;
+        w.duration_mins = 300; /* 5h = 18000s, 1% = 180s */
+        double now = 1795800000.0;
+        for (int pct = 1; pct <= 100; pct++) {
+            w.resets_at = now + pct * 180.0;
+            double pace = quota_pace_remaining_pct(&w, now);
+            int step = (int)floor(pace + 0.5);
+            CHECK(step == pct);
+        }
+    }
+
+    /* 5. SVG malformed input infinite-loop & invalid-number guard */
+    {
+        ULONG_PTR tok = 0;
+        GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
+        CHECK(GdiplusStartup(&tok, &gsi, NULL) == GDIP_OK);
+        GpPath *p1 = svg_path_create("M0 0 L10 -a L-. + - Q1 2 !@# A5 5 0 2 2 10 10 Z", FillModeWinding);
+        CHECK(p1 != NULL);
+        GdipDeletePath(p1);
+        svg_logos_init();
+        svg_logos_shutdown();
+        GdiplusShutdown(tok);
+    }
+
+    /* 6. Multi-monitor negative coordinate & custom auto-hide INI persistence */
+    {
+        AppConfig saved, loaded;
+        config_init_defaults(&saved);
+        saved.pos_x = -1280;
+        saved.pos_y = -240;
+        saved.horizontal = true;
+        saved.visible[PROV_CLAUDE] = false;
+        saved.edge_hide_ms = 3500;
+        saved.card_hide_ms = 1200;
+        config_save(&saved);
+
+        config_load(&loaded);
+        CHECK(loaded.pos_x == -1280);
+        CHECK(loaded.pos_y == -240);
+        CHECK(loaded.horizontal == true);
+        CHECK(loaded.visible[PROV_CLAUDE] == false);
+        CHECK(loaded.edge_hide_ms == 3500);
+        CHECK(loaded.card_hide_ms == 1200);
+
+        /* Clean up test INI written beside test_core.exe */
+        wchar_t ini[MAX_PATH * 2] = {0};
+        config_get_ini_path(ini, MAX_PATH * 2);
+        DeleteFileW(ini);
+    }
+
+    printf("ALL UNIT TESTS PASSED\n");
+    return 0;
+}

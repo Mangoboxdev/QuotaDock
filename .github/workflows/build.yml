@@ -1,0 +1,75 @@
+name: Build Windows Portable
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-make
+
+      - name: Static analysis (-fanalyzer)
+        shell: msys2 {0}
+        run: |
+          gcc -std=c11 -O2 -fanalyzer -Wall -Wextra -Wshadow -Wformat=2 -Wstrict-prototypes -Wundef -Wnull-dereference -Wcast-qual -Wwrite-strings -Wlogical-op -Wduplicated-cond -Wduplicated-branches -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 -fsyntax-only src/main.c src/render.c src/svg_path.c src/providers.c src/http_win.c src/config.c src/util.c src/json_min.c
+
+      - name: Build QuotaDock.exe
+        shell: msys2 {0}
+        run: |
+          mingw32-make -j4
+
+      - name: Build and run unit tests
+        shell: msys2 {0}
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 tests/test_core.c src/config.c src/json_min.c src/util.c src/svg_path.c -lgdiplus -ladvapi32 -lcrypt32 -lm -o build/test_core.exe
+          ./build/test_core.exe
+
+      - name: Package portable release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/QuotaDock-Portable | Out-Null
+          Copy-Item -Force build/QuotaDock.exe dist/QuotaDock-Portable/QuotaDock.exe
+          Copy-Item -Force docs/使用说明.txt dist/QuotaDock-Portable/使用说明.txt
+          Compress-Archive -Path dist/QuotaDock-Portable/* -DestinationPath dist/QuotaDock-Portable-win64.zip -CompressionLevel Optimal
+          Get-Item dist/QuotaDock-Portable/QuotaDock.exe, dist/QuotaDock-Portable-win64.zip
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuotaDock-Portable-win64
+          path: |
+            dist/QuotaDock-Portable/QuotaDock.exe
+            dist/QuotaDock-Portable-win64.zip
+
+      - name: Attach assets to GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/QuotaDock-Portable/QuotaDock.exe dist/QuotaDock-Portable-win64.zip --clobber
+          } else {
+            gh release create $tag dist/QuotaDock-Portable/QuotaDock.exe dist/QuotaDock-Portable-win64.zip --title "QuotaDock $tag" --generate-notes
+          }

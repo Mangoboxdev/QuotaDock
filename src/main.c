@@ -1,0 +1,2012 @@
+#include "quota.h"
+#include "gdiplus_c.h"
+#include "config.h"
+#include "providers.h"
+#include "render.h"
+#include "svg_path.h"
+#include "util.h"
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define IDI_APP_ICON 101
+
+#define WM_APP_TRAY          (WM_APP + 1)
+#define WM_APP_QUOTA_READY   (WM_APP + 2)
+#define WM_APP_SHOW_DOCK     (WM_APP + 3)
+
+#define TIMER_AUTO_REFRESH   1
+#define TIMER_CLOCK_REDRAW   2
+#define TIMER_HOVER_SHOW     3
+#define TIMER_CARD_GUARD     4
+#define TIMER_EDGE_GUARD     5
+#define TIMER_EDGE_ANIM      6
+
+#define EDGE_ANIM_DURATION_MS 150.0f
+
+/* Context / Tray menu command IDs */
+enum {
+    CMD_REFRESH = 1001,
+    CMD_TOGGLE_SHOW,
+    CMD_OPEN_OVERVIEW,
+    CMD_LAYOUT_VERTICAL,
+    CMD_LAYOUT_HORIZONTAL,
+    CMD_THEME_DARK,
+    CMD_THEME_LIGHT,
+    CMD_TOGGLE_PACE_DOTS,
+    CMD_TOGGLE_TOPMOST,
+    CMD_TOGGLE_LOCK,
+    CMD_TOGGLE_SNAP,
+    CMD_EDGE_HIDE_OFF,
+    CMD_EDGE_HIDE_2S,
+    CMD_EDGE_HIDE_3S,
+    CMD_EDGE_HIDE_5S,
+    CMD_EDGE_HIDE_10S,
+    CMD_EDGE_HIDE_CUSTOM,
+    CMD_CARD_HIDE_05S,
+    CMD_CARD_HIDE_1S,
+    CMD_CARD_HIDE_2S,
+    CMD_CARD_HIDE_3S,
+    CMD_CARD_HIDE_5S,
+    CMD_CARD_HIDE_CUSTOM,
+    CMD_VIS_CODEX,
+    CMD_VIS_ANTIGRAVITY,
+    CMD_VIS_CLAUDE,
+    CMD_SCALE_85,
+    CMD_SCALE_100,
+    CMD_SCALE_120,
+    CMD_INTERVAL_60,
+    CMD_INTERVAL_120,
+    CMD_INTERVAL_300,
+    CMD_TOGGLE_AUTOSTART,
+    CMD_OPEN_CONFIG_DIR,
+    CMD_EXIT
+};
+
+typedef struct {
+    HINSTANCE     hinst;
+    HWND          hwnd_dock;
+    HWND          hwnd_card;
+    HICON         hicon_app;
+    UINT          wm_taskbar_created;
+
+    AppConfig     cfg;
+    QuotaSnapshot snap;
+    DockLayout    dock_layout;
+    CardLayout    card_layout;
+
+    UINT          dpi;
+    int           hovered_slot;      /* -1 none, 0..visible_count-1 */
+    bool          hover_grip;
+    bool          hover_card_refresh;
+    bool          tracking_dock;
+    bool          tracking_card;
+
+    bool          card_visible;
+    bool          card_from_grip;    /* Opened via hovering the 3-dot grip */
+    int           card_focus_prov;   /* -1 all visible, 0..2 specific provider */
+    int           pending_hover_prov;/* Pending provider index before hover delay */
+    ULONGLONG     card_leave_tick;   /* Timestamp when cursor left trigger & card (0 = still inside) */
+    ULONGLONG     card_grace_until;  /* Optional grace window when opened from tray icon */
+
+    /* Edge auto-collapse state */
+    DockEdge      collapsed_edge;
+    bool          dock_collapsed;
+    int           collapsed_w;
+    int           collapsed_h;
+    int           edge_clip_px;
+    bool          edge_animating;
+    float         edge_anim_t;       /* 0.0 = expanded, 1.0 = collapsed */
+    float         edge_anim_from;
+    float         edge_anim_to;
+    ULONGLONG     edge_anim_start;
+    ULONGLONG     dock_leave_tick;   /* Timestamp when cursor left dock & card */
+    int           expanded_x;
+    int           expanded_y;
+    bool          menu_open;
+
+    /* Drag state */
+    bool          mouse_down;
+    bool          dragging;
+    POINT         drag_start_screen;
+    POINT         win_start_pos;
+
+    /* Background fetch sync */
+    CRITICAL_SECTION cs;
+    volatile LONG    fetch_running;
+    volatile LONG    exiting;
+    HANDLE           fetch_thread;
+    bool             owns_hicon;
+    bool             dock_hidden;
+    bool             isolated_mode;
+} AppState;
+
+static AppState g_app;
+
+/* Dynamic DPI helper compatible with Win10 1607+ */
+static UINT get_window_dpi_compat(HWND hwnd) {
+    typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+    static GetDpiForWindowFn fn = NULL;
+    static bool checked = false;
+    if (!checked) {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) fn = (GetDpiForWindowFn)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        checked = true;
+    }
+    if (fn && hwnd) {
+        UINT d = fn(hwnd);
+        if (d >= 72 && d <= 480) return d;
+    }
+    HDC dc = GetDC(hwnd);
+    UINT d = dc ? (UINT)GetDeviceCaps(dc, LOGPIXELSX) : 96;
+    if (dc) ReleaseDC(hwnd, dc);
+    return (d >= 72) ? d : 96;
+}
+
+static void enable_per_monitor_dpi(void) {
+    typedef BOOL (WINAPI *SetCtxFn)(HANDLE);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        SetCtxFn fn = (SetCtxFn)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (fn) {
+            /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
+            if (fn((HANDLE)(INT_PTR)-4)) return;
+        }
+    }
+    SetProcessDPIAware();
+}
+
+/* ============================================================================
+ * Tray Icon
+ * ============================================================================ */
+
+static void build_tray_tooltip(wchar_t *out, size_t cap) {
+    wchar_t parts[PROV_COUNT][48];
+    const wchar_t *short_names[PROV_COUNT] = { L"Codex", L"反重力", L"Claude" };
+
+    EnterCriticalSection(&g_app.cs);
+    for (int i = 0; i < PROV_COUNT; i++) {
+        const ProviderQuota *pq = &g_app.snap.providers[i];
+        if (pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid)) {
+            if (pq->primary.valid && pq->secondary.valid) {
+                _snwprintf(parts[i], 48, L"%ls %d%%/%d%%", short_names[i],
+                           pq->primary.remaining_percent, pq->secondary.remaining_percent);
+            } else {
+                const QuotaWindow *w = pq->primary.valid ? &pq->primary : &pq->secondary;
+                _snwprintf(parts[i], 48, L"%ls %d%%", short_names[i], w->remaining_percent);
+            }
+        } else if (pq->state == STATE_NO_AUTH) {
+            _snwprintf(parts[i], 48, L"%ls 未登录", short_names[i]);
+        } else if (pq->state == STATE_LOADING) {
+            _snwprintf(parts[i], 48, L"%ls ...", short_names[i]);
+        } else {
+            _snwprintf(parts[i], 48, L"%ls 异常", short_names[i]);
+        }
+        parts[i][47] = L'\0';
+    }
+    LeaveCriticalSection(&g_app.cs);
+
+    _snwprintf(out, cap, L"QuotaDock\n%ls | %ls | %ls", parts[0], parts[1], parts[2]);
+    out[cap - 1] = L'\0';
+}
+
+static void tray_add_or_update(bool add) {
+    if (g_app.isolated_mode) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_app.hwnd_dock;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = g_app.hicon_app;
+    build_tray_tooltip(nid.szTip, sizeof(nid.szTip) / sizeof(nid.szTip[0]));
+    Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &nid);
+}
+
+static void tray_remove(void) {
+    if (g_app.isolated_mode) return;
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_app.hwnd_dock;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+/* ============================================================================
+ * Background Fetch Worker
+ * ============================================================================ */
+
+typedef struct {
+    bool force;
+} FetchTaskArgs;
+
+static DWORD WINAPI fetch_worker_proc(LPVOID param) {
+    FetchTaskArgs *args = (FetchTaskArgs *)param;
+    bool force = args ? args->force : false;
+    free(args);
+
+    if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
+        InterlockedExchange(&g_app.fetch_running, 0);
+        return 0;
+    }
+
+    QuotaSnapshot local_copy;
+    EnterCriticalSection(&g_app.cs);
+    local_copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+
+    providers_fetch_all_cancellable(&local_copy, force, &g_app.exiting);
+
+    if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
+        InterlockedExchange(&g_app.fetch_running, 0);
+        return 0;
+    }
+
+    EnterCriticalSection(&g_app.cs);
+    g_app.snap = local_copy;
+    g_app.snap.is_refreshing = false;
+    LeaveCriticalSection(&g_app.cs);
+
+    InterlockedExchange(&g_app.fetch_running, 0);
+    HWND dock = g_app.hwnd_dock;
+    if (dock && InterlockedCompareExchange(&g_app.exiting, 0, 0) == 0) {
+        PostMessageW(dock, WM_APP_QUOTA_READY, 0, 0);
+    }
+    return 0;
+}
+
+static void trigger_async_fetch(bool force) {
+    if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) return;
+    if (InterlockedCompareExchange(&g_app.fetch_running, 1, 0) != 0) return;
+
+    if (g_app.fetch_thread) {
+        CloseHandle(g_app.fetch_thread);
+        g_app.fetch_thread = NULL;
+    }
+
+    EnterCriticalSection(&g_app.cs);
+    g_app.snap.is_refreshing = true;
+    LeaveCriticalSection(&g_app.cs);
+
+    FetchTaskArgs *args = (FetchTaskArgs *)malloc(sizeof(FetchTaskArgs));
+    if (!args) {
+        EnterCriticalSection(&g_app.cs);
+        g_app.snap.is_refreshing = false;
+        LeaveCriticalSection(&g_app.cs);
+        InterlockedExchange(&g_app.fetch_running, 0);
+        return;
+    }
+    args->force = force;
+    HANDLE th = CreateThread(NULL, 0, fetch_worker_proc, args, 0, NULL);
+    if (th) {
+        g_app.fetch_thread = th;
+    } else {
+        free(args);
+        EnterCriticalSection(&g_app.cs);
+        g_app.snap.is_refreshing = false;
+        LeaveCriticalSection(&g_app.cs);
+        InterlockedExchange(&g_app.fetch_running, 0);
+    }
+}
+
+/* ============================================================================
+ * Window Layout, Positioning, & Rendering
+ * ============================================================================ */
+
+static void clamp_dock_to_workarea(int *x, int *y, int w, int h) {
+    POINT pt = { *x + w / 2, *y + h / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+    RECT wa = mi.rcWork;
+    int pad = g_app.dock_layout.pad;
+    /* Clamp based on the visible pill bounds (ignoring outer shadow padding) */
+    int min_x = wa.left - pad;
+    int min_y = wa.top - pad;
+    int max_x = wa.right - (w - pad);
+    int max_y = wa.bottom - (h - pad);
+    if (min_x <= max_x) {
+        if (*x < min_x) *x = min_x;
+        if (*x > max_x) *x = max_x;
+    }
+    if (min_y <= max_y) {
+        if (*y < min_y) *y = min_y;
+        if (*y > max_y) *y = max_y;
+    }
+}
+
+/* Magnetic screen-edge snap based on the visible pill edges (works both live during drag and on release). */
+static void snap_dock_to_edges(int *x, int *y, int w, int h, bool on_release) {
+    if (!g_app.cfg.snap_edges) return;
+    POINT pt = { *x + w / 2, *y + h / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+
+    RECT wa = mi.rcWork;
+    RECT mr = mi.rcMonitor;
+    int pad = g_app.dock_layout.pad;
+    REAL dpi_s = (g_app.dpi > 0) ? ((REAL)g_app.dpi / 96.0f) : 1.0f;
+    int snap = (int)lroundf((on_release ? 40.0f : 32.0f) * dpi_s);
+    int edge_gap = (int)lroundf(3.0f * dpi_s);
+
+    int vleft   = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vtop    = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vright  = vleft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vbottom = vtop  + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    bool outer_left   = (mr.left   <= vleft);
+    bool outer_right  = (mr.right  >= vright);
+    bool outer_top    = (mr.top    <= vtop);
+    bool outer_bottom = (mr.bottom >= vbottom);
+
+    int pill_left   = *x + pad;
+    int pill_right  = *x + w - pad;
+    int pill_top    = *y + pad;
+    int pill_bottom = *y + h - pad;
+
+    int dl = pill_left - wa.left;
+    int dr = wa.right - pill_right;
+    if (abs(dl) <= snap || ((on_release || outer_left) && dl < 0)) {
+        *x = wa.left + edge_gap - pad;
+    } else if (abs(dr) <= snap || ((on_release || outer_right) && dr < 0)) {
+        *x = wa.right - edge_gap - (w - pad);
+    }
+
+    int dt = pill_top - wa.top;
+    int db = wa.bottom - pill_bottom;
+    if (abs(dt) <= snap || ((on_release || outer_top) && dt < 0)) {
+        *y = wa.top + edge_gap - pad;
+    } else if (abs(db) <= snap || ((on_release || outer_bottom) && db < 0)) {
+        *y = wa.bottom - edge_gap - (h - pad);
+    }
+}
+
+static void repaint_dock_at(const POINT *dst_pos) {
+    if (!g_app.hwnd_dock) return;
+    QuotaSnapshot copy;
+    EnterCriticalSection(&g_app.cs);
+    copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+    if (g_app.dock_collapsed) {
+        render_collapsed_dock_to_window(g_app.hwnd_dock, &g_app.cfg, &copy, &g_app.dock_layout,
+                                        g_app.collapsed_edge, g_app.dpi,
+                                        g_app.collapsed_w, g_app.collapsed_h, dst_pos);
+    } else {
+        render_dock_to_window(g_app.hwnd_dock, &g_app.cfg, &copy, &g_app.dock_layout,
+                              g_app.dpi, g_app.hovered_slot, g_app.hover_grip,
+                              g_app.edge_animating ? g_app.collapsed_edge : EDGE_NONE,
+                              g_app.edge_animating ? g_app.edge_anim_t : 0.0f,
+                              g_app.edge_clip_px, dst_pos);
+    }
+}
+
+static void repaint_dock(void) {
+    repaint_dock_at(NULL);
+}
+
+/* Compute exact workarea boundary coordinate in local dock window pixels for glitch-free clipping */
+static int calc_edge_clip_px(DockEdge edge, int exp_x, int exp_y, int exp_w, int exp_h) {
+    POINT pt = { exp_x + exp_w / 2, exp_y + exp_h / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return 0;
+    RECT wa = mi.rcWork;
+    if (edge == EDGE_LEFT)   return wa.left - exp_x;
+    if (edge == EDGE_RIGHT)  return wa.right - exp_x;
+    if (edge == EDGE_TOP)    return wa.top - exp_y;
+    if (edge == EDGE_BOTTOM) return wa.bottom - exp_y;
+    return 0;
+}
+
+/* Detect which workarea edge the expanded dock is currently docked against (or EDGE_NONE) */
+static DockEdge detect_dock_edge(int x, int y, int w, int h) {
+    POINT pt = { x + w / 2, y + h / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return EDGE_NONE;
+
+    RECT wa = mi.rcWork;
+    int pad = g_app.dock_layout.pad;
+    REAL dpi_s = (g_app.dpi > 0) ? ((REAL)g_app.dpi / 96.0f) : 1.0f;
+    int tol = (int)lroundf(16.0f * dpi_s);
+
+    int dl = abs((x + pad) - wa.left);
+    int dr = abs(wa.right - (x + w - pad));
+    int dt = abs((y + pad) - wa.top);
+    int db = abs(wa.bottom - (y + h - pad));
+
+    DockEdge h_edge = (dl <= dr) ? EDGE_LEFT : EDGE_RIGHT;
+    int h_dist = (dl <= dr) ? dl : dr;
+    DockEdge v_edge = (dt <= db) ? EDGE_TOP : EDGE_BOTTOM;
+    int v_dist = (dt <= db) ? dt : db;
+
+    /* Corner preference: vertical dock prefers side edges; horizontal dock prefers top/bottom */
+    if (!g_app.cfg.horizontal) {
+        if (h_dist <= tol) return h_edge;
+        if (v_dist <= tol) return v_edge;
+    } else {
+        if (v_dist <= tol) return v_edge;
+        if (h_dist <= tol) return h_edge;
+    }
+    return EDGE_NONE;
+}
+
+static void snap_dock_to_nearest_edge(HWND hwnd) {
+    if (!hwnd) return;
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    int x = rc.left, y = rc.top;
+    int w = g_app.dock_layout.width;
+    int h = g_app.dock_layout.height;
+    POINT pt = { x + w / 2, y + h / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return;
+
+    RECT wa = mi.rcWork;
+    int pad = g_app.dock_layout.pad;
+    REAL dpi_s = (g_app.dpi > 0) ? ((REAL)g_app.dpi / 96.0f) : 1.0f;
+    int edge_gap = (int)lroundf(3.0f * dpi_s);
+
+    int dl = (x + pad) - wa.left;
+    int dr = wa.right - (x + w - pad);
+    int dt = (y + pad) - wa.top;
+    int db = wa.bottom - (y + h - pad);
+
+    if (!g_app.cfg.horizontal) {
+        x = (dl <= dr) ? (wa.left + edge_gap - pad) : (wa.right - edge_gap - (w - pad));
+    } else {
+        y = (dt <= db) ? (wa.top + edge_gap - pad) : (wa.bottom - edge_gap - (h - pad));
+    }
+    clamp_dock_to_workarea(&x, &y, w, h);
+    SetWindowPos(hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    g_app.cfg.pos_x = x;
+    g_app.cfg.pos_y = y;
+    g_app.expanded_x = x;
+    g_app.expanded_y = y;
+}
+
+static void calc_collapsed_tab_pos(DockEdge edge, int exp_x, int exp_y, int exp_w, int exp_h,
+                                   int tab_w, int tab_h, int *out_x, int *out_y) {
+    POINT pt = { exp_x + exp_w / 2, exp_y + exp_h / 2 };
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    RECT wa = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+
+    int tx = exp_x, ty = exp_y;
+    if (edge == EDGE_LEFT) {
+        tx = wa.left;
+        ty = exp_y + (exp_h - tab_h) / 2;
+    } else if (edge == EDGE_RIGHT) {
+        tx = wa.right - tab_w;
+        ty = exp_y + (exp_h - tab_h) / 2;
+    } else if (edge == EDGE_TOP) {
+        tx = exp_x + (exp_w - tab_w) / 2;
+        ty = wa.top;
+    } else {
+        tx = exp_x + (exp_w - tab_w) / 2;
+        ty = wa.bottom - tab_h;
+    }
+    if (tx < wa.left) tx = wa.left;
+    if (ty < wa.top)  ty = wa.top;
+    if (tx + tab_w > wa.right)  tx = wa.right - tab_w;
+    if (ty + tab_h > wa.bottom) ty = wa.bottom - tab_h;
+    *out_x = tx;
+    *out_y = ty;
+}
+
+static void expand_dock_instant(void) {
+    if (!g_app.hwnd_dock) return;
+    KillTimer(g_app.hwnd_dock, TIMER_EDGE_ANIM);
+    bool was_collapsed = g_app.dock_collapsed;
+    bool was_changed = was_collapsed || g_app.edge_animating;
+    g_app.dock_collapsed = false;
+    g_app.edge_animating = false;
+    g_app.edge_anim_t = 0.0f;
+    g_app.collapsed_edge = EDGE_NONE;
+    g_app.dock_leave_tick = 0;
+    if (was_collapsed) {
+        POINT dst = { g_app.expanded_x, g_app.expanded_y };
+        HWND insert_after = g_app.cfg.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+        repaint_dock_at(&dst);
+        SetWindowPos(g_app.hwnd_dock, insert_after, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else if (was_changed) {
+        repaint_dock();
+    }
+}
+
+static void start_edge_collapse(DockEdge edge) {
+    if (!g_app.hwnd_dock || edge == EDGE_NONE || g_app.dock_collapsed) return;
+    RECT rc;
+    GetWindowRect(g_app.hwnd_dock, &rc);
+    g_app.expanded_x = rc.left;
+    g_app.expanded_y = rc.top;
+    g_app.collapsed_edge = edge;
+    g_app.edge_clip_px = calc_edge_clip_px(edge, rc.left, rc.top,
+                                           g_app.dock_layout.width, g_app.dock_layout.height);
+    g_app.hovered_slot = -1;
+    g_app.hover_grip = false;
+    g_app.edge_animating = true;
+    g_app.edge_anim_from = g_app.edge_anim_t;
+    g_app.edge_anim_to = 1.0f;
+    g_app.edge_anim_start = GetTickCount64();
+    SetTimer(g_app.hwnd_dock, TIMER_EDGE_ANIM, 16, NULL);
+    repaint_dock();
+}
+
+static void start_edge_expand(void) {
+    if (!g_app.hwnd_dock) return;
+    if (!g_app.dock_collapsed && !(g_app.edge_animating && g_app.edge_anim_to > 0.5f)) return;
+    bool was_collapsed = g_app.dock_collapsed;
+    if (was_collapsed) {
+        g_app.dock_collapsed = false;
+        g_app.edge_anim_t = 1.0f;
+        g_app.edge_clip_px = calc_edge_clip_px(g_app.collapsed_edge,
+                                               g_app.expanded_x, g_app.expanded_y,
+                                               g_app.dock_layout.width, g_app.dock_layout.height);
+    }
+    g_app.edge_animating = true;
+    g_app.edge_anim_from = g_app.edge_anim_t;
+    g_app.edge_anim_to = 0.0f;
+    g_app.edge_anim_start = GetTickCount64();
+    g_app.dock_leave_tick = 0;
+    SetTimer(g_app.hwnd_dock, TIMER_EDGE_ANIM, 16, NULL);
+    if (was_collapsed) {
+        POINT dst = { g_app.expanded_x, g_app.expanded_y };
+        HWND insert_after = g_app.cfg.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+        repaint_dock_at(&dst);
+        SetWindowPos(g_app.hwnd_dock, insert_after, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        repaint_dock();
+    }
+}
+
+static void repaint_card(void) {
+    if (!g_app.hwnd_card || !g_app.card_visible) return;
+    QuotaSnapshot copy;
+    EnterCriticalSection(&g_app.cs);
+    copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+
+    render_calc_card_layout(&g_app.cfg, &copy, g_app.card_focus_prov, g_app.dpi, &g_app.card_layout);
+
+    /* Position card smartly next to the dock without going off-screen */
+    RECT drc;
+    GetWindowRect(g_app.hwnd_dock, &drc);
+    HMONITOR mon = MonitorFromRect(&drc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    RECT wa = mi.rcWork;
+
+    int cw = g_app.card_layout.width;
+    int ch = g_app.card_layout.height;
+    int gap = (int)lroundf(4.0f * (g_app.dpi / 96.0f));
+    int cx = 0, cy = 0;
+
+    if (!g_app.cfg.horizontal) {
+        int dock_mid_x = (drc.left + drc.right) / 2;
+        int wa_mid_x   = (wa.left + wa.right) / 2;
+        if (dock_mid_x <= wa_mid_x) {
+            cx = drc.right + gap;
+            if (cx + cw > wa.right) cx = drc.left - cw - gap;
+        } else {
+            cx = drc.left - cw - gap;
+            if (cx < wa.left) cx = drc.right + gap;
+        }
+        /* Vertically align near the focused provider's ring (stable even after cursor enters card) */
+        int anchor_y = (drc.top + drc.bottom) / 2;
+        if (g_app.card_focus_prov >= 0) {
+            for (int i = 0; i < g_app.dock_layout.visible_count; i++) {
+                if ((int)g_app.dock_layout.order[i] == g_app.card_focus_prov) {
+                    RECT rr = g_app.dock_layout.ring_rects[i];
+                    anchor_y = drc.top + (rr.top + rr.bottom) / 2;
+                    break;
+                }
+            }
+        }
+        cy = anchor_y - ch / 2;
+    } else {
+        int dock_mid_y = (drc.top + drc.bottom) / 2;
+        int wa_mid_y   = (wa.top + wa.bottom) / 2;
+        if (dock_mid_y <= wa_mid_y) {
+            cy = drc.bottom + gap;
+            if (cy + ch > wa.bottom) cy = drc.top - ch - gap;
+        } else {
+            cy = drc.top - ch - gap;
+            if (cy < wa.top) cy = drc.bottom + gap;
+        }
+        int anchor_x = (drc.left + drc.right) / 2;
+        cx = anchor_x - cw / 2;
+    }
+
+    if (cx < wa.left) cx = wa.left;
+    if (cy < wa.top) cy = wa.top;
+    if (cx + cw > wa.right) cx = wa.right - cw;
+    if (cy + ch > wa.bottom) cy = wa.bottom - ch;
+
+    POINT card_dst = { cx, cy };
+    render_card_to_window(g_app.hwnd_card, &g_app.cfg, &copy, g_app.card_focus_prov,
+                          &g_app.card_layout, g_app.dpi, g_app.hover_card_refresh, &card_dst);
+    SetWindowPos(g_app.hwnd_card, g_app.cfg.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static void show_card(int focus_prov, bool from_grip) {
+    if (g_app.dock_collapsed || g_app.edge_animating) {
+        expand_dock_instant();
+    }
+    g_app.card_visible = true;
+    g_app.card_from_grip = from_grip;
+    g_app.card_focus_prov = focus_prov;
+    g_app.card_leave_tick = 0;
+    g_app.card_grace_until = 0;
+    g_app.dock_leave_tick = 0;
+    repaint_card();
+    SetTimer(g_app.hwnd_dock, TIMER_CARD_GUARD, 60, NULL);
+}
+
+static void show_card_from_tray(void) {
+    show_card(-1, false);
+    g_app.card_grace_until = GetTickCount64() + 3000ULL;
+}
+
+static void hide_card(void) {
+    KillTimer(g_app.hwnd_dock, TIMER_HOVER_SHOW);
+    KillTimer(g_app.hwnd_dock, TIMER_CARD_GUARD);
+    g_app.card_visible = false;
+    g_app.card_from_grip = false;
+    g_app.card_leave_tick = 0;
+    g_app.card_grace_until = 0;
+    g_app.hover_card_refresh = false;
+    if (g_app.hwnd_card) ShowWindow(g_app.hwnd_card, SW_HIDE);
+}
+
+static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
+    bool was_collapsed = g_app.dock_collapsed;
+    DockEdge prev_edge = EDGE_NONE;
+    if (preserve_pos && g_app.hwnd_dock && g_app.dock_layout.width > 0) {
+        if (was_collapsed) {
+            prev_edge = g_app.collapsed_edge;
+        } else {
+            RECT old_rc;
+            GetWindowRect(g_app.hwnd_dock, &old_rc);
+            prev_edge = detect_dock_edge(old_rc.left, old_rc.top,
+                                         g_app.dock_layout.width, g_app.dock_layout.height);
+        }
+    }
+
+    if (g_app.dock_collapsed || g_app.edge_animating) {
+        KillTimer(g_app.hwnd_dock, TIMER_EDGE_ANIM);
+        g_app.dock_collapsed = false;
+        g_app.edge_animating = false;
+        g_app.edge_anim_t = 0.0f;
+        g_app.collapsed_edge = EDGE_NONE;
+        g_app.dock_leave_tick = 0;
+    }
+
+    g_app.dpi = (override_dpi >= 72 && override_dpi <= 480)
+                    ? override_dpi
+                    : get_window_dpi_compat(g_app.hwnd_dock);
+    render_calc_dock_layout(&g_app.cfg, g_app.dpi, &g_app.dock_layout);
+
+    int x = g_app.cfg.pos_x;
+    int y = g_app.cfg.pos_y;
+    if (preserve_pos && g_app.hwnd_dock) {
+        if (was_collapsed) {
+            x = g_app.expanded_x;
+            y = g_app.expanded_y;
+        } else {
+            RECT rc;
+            GetWindowRect(g_app.hwnd_dock, &rc);
+            x = rc.left;
+            y = rc.top;
+        }
+        /* Keep edge docking intact when dock resizes (e.g. layout/scale/provider toggle on right/bottom edge) */
+        if (prev_edge != EDGE_NONE && !g_app.dragging) {
+            POINT pt = { x + g_app.dock_layout.width / 2, y + g_app.dock_layout.height / 2 };
+            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi)) {
+                RECT wa = mi.rcWork;
+                int pad = g_app.dock_layout.pad;
+                int edge_gap = (int)lroundf(3.0f * (g_app.dpi / 96.0f));
+                if (prev_edge == EDGE_LEFT)        x = wa.left + edge_gap - pad;
+                else if (prev_edge == EDGE_RIGHT)  x = wa.right - edge_gap - (g_app.dock_layout.width - pad);
+                else if (prev_edge == EDGE_TOP)    y = wa.top + edge_gap - pad;
+                else if (prev_edge == EDGE_BOTTOM) y = wa.bottom - edge_gap - (g_app.dock_layout.height - pad);
+            }
+        }
+    }
+    if (x == POS_UNSET || y == POS_UNSET) {
+        /* Default placement: left edge of primary monitor work area, vertically centered */
+        RECT wa;
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        int margin = (int)lroundf(3.0f * (g_app.dpi / 96.0f));
+        x = wa.left + margin - g_app.dock_layout.pad;
+        y = wa.top + ((wa.bottom - wa.top) - g_app.dock_layout.height) / 2;
+    }
+    if (!g_app.dragging) {
+        clamp_dock_to_workarea(&x, &y, g_app.dock_layout.width, g_app.dock_layout.height);
+        g_app.cfg.pos_x = x;
+        g_app.cfg.pos_y = y;
+        g_app.expanded_x = x;
+        g_app.expanded_y = y;
+    }
+
+    POINT dst = { x, y };
+    HWND insert_after = g_app.cfg.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+    repaint_dock_at(&dst);
+    SetWindowPos(g_app.hwnd_dock, insert_after, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (g_app.hwnd_card) {
+        SetWindowPos(g_app.hwnd_card, insert_after, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if (g_app.card_visible) repaint_card();
+}
+
+static void reset_refresh_timer(void) {
+    KillTimer(g_app.hwnd_dock, TIMER_AUTO_REFRESH);
+    SetTimer(g_app.hwnd_dock, TIMER_AUTO_REFRESH, (UINT)g_app.cfg.refresh_secs * 1000U, NULL);
+}
+
+/* ============================================================================
+ * Native Win32 Custom Seconds Input Dialog (zero external dependencies)
+ * ============================================================================ */
+
+typedef struct {
+    HWND   hwnd_edit;
+    double min_secs;
+    double max_secs;
+    bool   allow_zero;
+    bool   done;
+    bool   accepted;
+    double result_secs;
+} InputDlgState;
+
+static LRESULT CALLBACK input_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    InputDlgState *st = (InputDlgState *)(LONG_PTR)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_COMMAND: {
+            UINT id = LOWORD(wp);
+            if (id == IDOK && st) {
+                wchar_t buf[64] = {0};
+                GetWindowTextW(st->hwnd_edit, buf, 64);
+                wchar_t *p = buf;
+                while (*p == L' ' || *p == L'\t') p++;
+                wchar_t *end = NULL;
+                double val = wcstod(p, &end);
+                while (end && (*end == L' ' || *end == L'\t')) end++;
+                bool valid = (end != NULL && end != p && *end == L'\0' && isfinite(val));
+                if (valid && st->allow_zero && fabs(val) < 1e-9) {
+                    st->result_secs = 0.0;
+                    st->accepted = true;
+                    st->done = true;
+                } else if (valid && val >= st->min_secs - 1e-9 && val <= st->max_secs + 1e-9) {
+                    if (val < st->min_secs) val = st->min_secs;
+                    if (val > st->max_secs) val = st->max_secs;
+                    st->result_secs = val;
+                    st->accepted = true;
+                    st->done = true;
+                } else {
+                    wchar_t err[160];
+                    if (st->allow_zero) {
+                        _snwprintf(err, 160, L"请输入 0（关闭）或 %.1f ~ %.0f 之间的秒数。", st->min_secs, st->max_secs);
+                    } else {
+                        _snwprintf(err, 160, L"请输入 %.1f ~ %.0f 之间的秒数。", st->min_secs, st->max_secs);
+                    }
+                    err[159] = L'\0';
+                    MessageBoxW(hwnd, err, APP_NAME_W, MB_ICONWARNING | MB_OK);
+                    SetFocus(st->hwnd_edit);
+                    SendMessageW(st->hwnd_edit, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            } else if (id == IDCANCEL && st) {
+                st->accepted = false;
+                st->done = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) {
+                st->accepted = false;
+                st->done = true;
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void format_secs_short(int ms, wchar_t *out, size_t cap) {
+    if (ms <= 0) {
+        wcsncpy(out, L"关闭", cap - 1);
+    } else if (ms % 1000 == 0) {
+        _snwprintf(out, cap, L"%d 秒", ms / 1000);
+    } else if (ms % 100 == 0) {
+        _snwprintf(out, cap, L"%.1f 秒", (double)ms / 1000.0);
+    } else {
+        _snwprintf(out, cap, L"%.2f 秒", (double)ms / 1000.0);
+    }
+    out[cap - 1] = L'\0';
+}
+
+static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prompt,
+                                       double cur_secs, double min_secs, double max_secs,
+                                       bool allow_zero, double *out_secs) {
+    static bool cls_registered = false;
+    if (!cls_registered) {
+        WNDCLASSEXW wc = {
+            .cbSize = sizeof(wc),
+            .lpfnWndProc = input_dlg_proc,
+            .hInstance = g_app.hinst,
+            .hCursor = LoadCursorW(NULL, IDC_ARROW),
+            .hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1),
+            .lpszClassName = L"QuotaDockInputDlg"
+        };
+        RegisterClassExW(&wc);
+        cls_registered = true;
+    }
+
+    REAL s = (g_app.dpi > 0) ? ((REAL)g_app.dpi / 96.0f) : 1.0f;
+    int cw = (int)lroundf(340.0f * s);
+    int ch = (int)lroundf(148.0f * s);
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD ex_style = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST;
+    RECT wr = { 0, 0, cw, ch };
+    AdjustWindowRectEx(&wr, style, FALSE, ex_style);
+    int ww = wr.right - wr.left;
+    int wh = wr.bottom - wr.top;
+
+    POINT cur_pt = {0};
+    HMONITOR mon = NULL;
+    if (GetCursorPos(&cur_pt)) {
+        mon = MonitorFromPoint(cur_pt, MONITOR_DEFAULTTONEAREST);
+    } else if (g_app.hwnd_dock) {
+        mon = MonitorFromWindow(g_app.hwnd_dock, MONITOR_DEFAULTTONEAREST);
+    }
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    RECT wa = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (mon && GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+    int wx = wa.left + ((wa.right - wa.left) - ww) / 2;
+    int wy = wa.top + ((wa.bottom - wa.top) - wh) / 2;
+
+    HWND dlg = CreateWindowExW(ex_style, L"QuotaDockInputDlg", title, style,
+                               wx, wy, ww, wh, NULL, NULL, g_app.hinst, NULL);
+    if (!dlg) return false;
+    if (g_app.hicon_app) {
+        SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)g_app.hicon_app);
+    }
+
+    HFONT font = CreateFontW(-(int)lroundf(14.0f * s), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+
+    int pad = (int)lroundf(16.0f * s);
+    HWND hLbl = CreateWindowExW(0, L"STATIC", prompt, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                pad, pad, cw - pad * 2, (int)lroundf(40.0f * s),
+                                dlg, NULL, g_app.hinst, NULL);
+
+    wchar_t init_txt[32];
+    int cur_ms = (int)lround(cur_secs * 1000.0);
+    if (cur_ms % 1000 == 0) {
+        _snwprintf(init_txt, 32, L"%d", cur_ms / 1000);
+    } else if (cur_ms % 100 == 0) {
+        _snwprintf(init_txt, 32, L"%.1f", cur_secs);
+    } else {
+        _snwprintf(init_txt, 32, L"%.2f", cur_secs);
+    }
+    init_txt[31] = L'\0';
+
+    int edit_y = pad + (int)lroundf(46.0f * s);
+    int edit_h = (int)lroundf(26.0f * s);
+    HWND hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", init_txt,
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                 pad, edit_y, cw - pad * 2, edit_h,
+                                 dlg, (HMENU)101, g_app.hinst, NULL);
+    if (!hEdit) {
+        DestroyWindow(dlg);
+        if (font) DeleteObject(font);
+        return false;
+    }
+
+    int btn_w = (int)lroundf(76.0f * s);
+    int btn_h = (int)lroundf(28.0f * s);
+    int btn_y = ch - pad - btn_h;
+    HWND hCancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                   cw - pad - btn_w, btn_y, btn_w, btn_h,
+                                   dlg, (HMENU)IDCANCEL, g_app.hinst, NULL);
+    HWND hOk = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                               cw - pad - btn_w * 2 - (int)lroundf(10.0f * s), btn_y, btn_w, btn_h,
+                               dlg, (HMENU)IDOK, g_app.hinst, NULL);
+
+    if (font) {
+        SendMessageW(hLbl, WM_SETFONT, (WPARAM)font, FALSE);
+        SendMessageW(hEdit, WM_SETFONT, (WPARAM)font, FALSE);
+        SendMessageW(hOk, WM_SETFONT, (WPARAM)font, FALSE);
+        SendMessageW(hCancel, WM_SETFONT, (WPARAM)font, FALSE);
+    }
+
+    InputDlgState st = {
+        .hwnd_edit = hEdit,
+        .min_secs = min_secs,
+        .max_secs = max_secs,
+        .allow_zero = allow_zero,
+        .done = false,
+        .accepted = false,
+        .result_secs = cur_secs
+    };
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
+
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    SetFocus(hEdit);
+    SendMessageW(hEdit, EM_SETSEL, 0, -1);
+
+    MSG m;
+    while (!st.done) {
+        BOOL r = GetMessageW(&m, NULL, 0, 0);
+        if (r <= 0) {
+            if (r == 0) PostQuitMessage((int)m.wParam);
+            break;
+        }
+        if (m.message == WM_KEYDOWN && (m.hwnd == dlg || IsChild(dlg, m.hwnd))) {
+            if (m.wParam == VK_RETURN) {
+                PostMessageW(dlg, WM_COMMAND, IDOK, 0);
+                continue;
+            }
+            if (m.wParam == VK_ESCAPE) {
+                PostMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+                continue;
+            }
+        }
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    DestroyWindow(dlg);
+    if (font) DeleteObject(font);
+    if (st.accepted && out_secs) *out_secs = st.result_secs;
+    return st.accepted;
+}
+
+/* ============================================================================
+ * Popup Context Menu (shared by Dock right-click & Tray right-click)
+ * ============================================================================ */
+
+static void show_context_menu(HWND hwnd, POINT pt_screen) {
+    if (g_app.menu_open) return;
+    hide_card();
+    g_app.menu_open = true;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) { g_app.menu_open = false; return; }
+
+    AppendMenuW(menu, MF_STRING, CMD_REFRESH, L"立即刷新额度");
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_OVERVIEW, L"展开全部配额详情");
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_SHOW, g_app.dock_hidden ? L"显示浮窗" : L"隐藏浮窗");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+
+    /* Layout submenu */
+    HMENU m_layout = CreatePopupMenu();
+    AppendMenuW(m_layout, MF_STRING | (!g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_VERTICAL,   L"竖排");
+    AppendMenuW(m_layout, MF_STRING | ( g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_HORIZONTAL, L"横排胶囊");
+    AppendMenuW(m_layout, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 85  ? MF_CHECKED : 0), CMD_SCALE_85,  L"紧凑尺寸 (85%)");
+    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 100 ? MF_CHECKED : 0), CMD_SCALE_100, L"标准尺寸 (100%)");
+    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 120 ? MF_CHECKED : 0), CMD_SCALE_120, L"大号尺寸 (120%)");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_layout, L"浮窗布局与尺寸");
+
+    /* Appearance submenu */
+    HMENU m_theme = CreatePopupMenu();
+    AppendMenuW(m_theme, MF_STRING | ( g_app.cfg.dark_theme ? MF_CHECKED : 0), CMD_THEME_DARK,  L"深色模式");
+    AppendMenuW(m_theme, MF_STRING | (!g_app.cfg.dark_theme ? MF_CHECKED : 0), CMD_THEME_LIGHT, L"浅色模式");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_theme, L"外观主题");
+
+    /* Providers visibility submenu */
+    HMENU m_prov = CreatePopupMenu();
+    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[PROV_CODEX]       ? MF_CHECKED : 0), CMD_VIS_CODEX,       L"Codex (OpenAI)");
+    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[PROV_ANTIGRAVITY] ? MF_CHECKED : 0), CMD_VIS_ANTIGRAVITY, L"反重力 (Antigravity)");
+    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[PROV_CLAUDE]      ? MF_CHECKED : 0), CMD_VIS_CLAUDE,      L"Claude (Anthropic)");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_prov, L"显示订阅项");
+
+    /* Refresh interval submenu */
+    HMENU m_int = CreatePopupMenu();
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 60  ? MF_CHECKED : 0), CMD_INTERVAL_60,  L"每 1 分钟");
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 120 ? MF_CHECKED : 0), CMD_INTERVAL_120, L"每 2 分钟（推荐）");
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 300 ? MF_CHECKED : 0), CMD_INTERVAL_300, L"每 5 分钟");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_int, L"自动刷新频率");
+
+    /* Auto-collapse submenu (both docked floating pill & popup detail card) */
+    HMENU m_hide = CreatePopupMenu();
+    int ems = g_app.cfg.edge_hide_ms;
+    bool edge_is_custom = (ems > 0 && ems != 2000 && ems != 3000 && ems != 5000 && ems != 10000);
+    wchar_t edge_custom_lbl[64];
+    if (edge_is_custom) {
+        wchar_t sv[24];
+        format_secs_short(ems, sv, 24);
+        _snwprintf(edge_custom_lbl, 64, L"自定义贴边收起秒数 (%ls)...", sv);
+    } else {
+        wcsncpy(edge_custom_lbl, L"自定义贴边收起秒数...", 63);
+    }
+    edge_custom_lbl[63] = L'\0';
+
+    AppendMenuW(m_hide, MF_STRING | (ems == 0     ? MF_CHECKED : 0), CMD_EDGE_HIDE_OFF, L"浮窗贴边收起：关闭");
+    AppendMenuW(m_hide, MF_STRING | (ems == 2000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_2S,  L"浮窗贴边收起：2 秒");
+    AppendMenuW(m_hide, MF_STRING | (ems == 3000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_3S,  L"浮窗贴边收起：3 秒");
+    AppendMenuW(m_hide, MF_STRING | (ems == 5000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_5S,  L"浮窗贴边收起：5 秒");
+    AppendMenuW(m_hide, MF_STRING | (ems == 10000 ? MF_CHECKED : 0), CMD_EDGE_HIDE_10S, L"浮窗贴边收起：10 秒");
+    AppendMenuW(m_hide, MF_STRING | (edge_is_custom ? MF_CHECKED : 0), CMD_EDGE_HIDE_CUSTOM, edge_custom_lbl);
+    AppendMenuW(m_hide, MF_SEPARATOR, 0, NULL);
+
+    int cms = g_app.cfg.card_hide_ms;
+    bool card_is_custom = (cms != 500 && cms != 1000 && cms != 2000 && cms != 3000 && cms != 5000);
+    wchar_t card_custom_lbl[64];
+    if (card_is_custom) {
+        wchar_t sv[24];
+        format_secs_short(cms, sv, 24);
+        _snwprintf(card_custom_lbl, 64, L"自定义卡片隐藏秒数 (%ls)...", sv);
+    } else {
+        wcsncpy(card_custom_lbl, L"自定义卡片隐藏秒数...", 63);
+    }
+    card_custom_lbl[63] = L'\0';
+
+    AppendMenuW(m_hide, MF_STRING | (cms == 500  ? MF_CHECKED : 0), CMD_CARD_HIDE_05S, L"详情卡片隐藏：0.5 秒");
+    AppendMenuW(m_hide, MF_STRING | (cms == 1000 ? MF_CHECKED : 0), CMD_CARD_HIDE_1S,  L"详情卡片隐藏：1 秒");
+    AppendMenuW(m_hide, MF_STRING | (cms == 2000 ? MF_CHECKED : 0), CMD_CARD_HIDE_2S,  L"详情卡片隐藏：2 秒");
+    AppendMenuW(m_hide, MF_STRING | (cms == 3000 ? MF_CHECKED : 0), CMD_CARD_HIDE_3S,  L"详情卡片隐藏：3 秒");
+    AppendMenuW(m_hide, MF_STRING | (cms == 5000 ? MF_CHECKED : 0), CMD_CARD_HIDE_5S,  L"详情卡片隐藏：5 秒");
+    AppendMenuW(m_hide, MF_STRING | (card_is_custom ? MF_CHECKED : 0), CMD_CARD_HIDE_CUSTOM, card_custom_lbl);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_hide, L"自动收起设置");
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.show_pace_dots ? MF_CHECKED : 0), CMD_TOGGLE_PACE_DOTS, L"显示建议用量白点");
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.always_on_top  ? MF_CHECKED : 0), CMD_TOGGLE_TOPMOST,   L"始终置顶");
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.lock_position  ? MF_CHECKED : 0), CMD_TOGGLE_LOCK,      L"锁定浮窗位置");
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.snap_edges     ? MF_CHECKED : 0), CMD_TOGGLE_SNAP,      L"边缘自动吸附");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING | (config_is_autostart_enabled() ? MF_CHECKED : 0), CMD_TOGGLE_AUTOSTART, L"开机自动启动");
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG_DIR, L"打开便携配置目录");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出 QuotaDock");
+
+    SetForegroundWindow(hwnd);
+    UINT cmd = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                    pt_screen.x, pt_screen.y, 0, hwnd, NULL);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    bool need_save = false;
+    bool need_relayout = false;
+    int prev_edge_hide = g_app.cfg.edge_hide_ms;
+
+    switch (cmd) {
+        case CMD_REFRESH:
+            trigger_async_fetch(true);
+            repaint_card();
+            break;
+        case CMD_OPEN_OVERVIEW:
+            if (g_app.dock_hidden) {
+                g_app.dock_hidden = false;
+                ShowWindow(g_app.hwnd_dock, SW_SHOWNOACTIVATE);
+            }
+            expand_dock_instant();
+            show_card_from_tray();
+            break;
+        case CMD_TOGGLE_SHOW:
+            g_app.dock_hidden = !g_app.dock_hidden;
+            if (g_app.dock_hidden) {
+                hide_card();
+                expand_dock_instant();
+                ShowWindow(g_app.hwnd_dock, SW_HIDE);
+            } else {
+                ShowWindow(g_app.hwnd_dock, SW_SHOWNOACTIVATE);
+                repaint_dock();
+            }
+            break;
+        case CMD_LAYOUT_VERTICAL:
+            g_app.cfg.horizontal = false; need_save = need_relayout = true; break;
+        case CMD_LAYOUT_HORIZONTAL:
+            g_app.cfg.horizontal = true;  need_save = need_relayout = true; break;
+        case CMD_SCALE_85:
+            g_app.cfg.ring_scale_pct = 85;  need_save = need_relayout = true; break;
+        case CMD_SCALE_100:
+            g_app.cfg.ring_scale_pct = 100; need_save = need_relayout = true; break;
+        case CMD_SCALE_120:
+            g_app.cfg.ring_scale_pct = 120; need_save = need_relayout = true; break;
+        case CMD_THEME_DARK:
+            g_app.cfg.dark_theme = true;  need_save = true;
+            if (!g_app.dock_hidden) repaint_dock();
+            repaint_card();
+            break;
+        case CMD_THEME_LIGHT:
+            g_app.cfg.dark_theme = false; need_save = true;
+            if (!g_app.dock_hidden) repaint_dock();
+            repaint_card();
+            break;
+        case CMD_TOGGLE_PACE_DOTS:
+            g_app.cfg.show_pace_dots = !g_app.cfg.show_pace_dots;
+            need_save = true;
+            if (!g_app.dock_hidden) repaint_dock();
+            repaint_card();
+            break;
+        case CMD_TOGGLE_TOPMOST:
+            g_app.cfg.always_on_top = !g_app.cfg.always_on_top;
+            need_save = need_relayout = true; break;
+        case CMD_TOGGLE_LOCK:
+            g_app.cfg.lock_position = !g_app.cfg.lock_position;
+            need_save = true; break;
+        case CMD_TOGGLE_SNAP:
+            g_app.cfg.snap_edges = !g_app.cfg.snap_edges;
+            if (g_app.cfg.snap_edges && !g_app.dock_hidden && !g_app.dock_collapsed && g_app.hwnd_dock) {
+                RECT rc;
+                GetWindowRect(g_app.hwnd_dock, &rc);
+                int nx = rc.left, ny = rc.top;
+                snap_dock_to_edges(&nx, &ny, rc.right - rc.left, rc.bottom - rc.top, true);
+                clamp_dock_to_workarea(&nx, &ny, rc.right - rc.left, rc.bottom - rc.top);
+                if (nx != rc.left || ny != rc.top) {
+                    SetWindowPos(g_app.hwnd_dock, NULL, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    g_app.cfg.pos_x = nx;
+                    g_app.cfg.pos_y = ny;
+                    g_app.expanded_x = nx;
+                    g_app.expanded_y = ny;
+                }
+            }
+            need_save = true; break;
+        case CMD_EDGE_HIDE_OFF:
+            g_app.cfg.edge_hide_ms = 0;
+            expand_dock_instant();
+            need_save = true;
+            break;
+        case CMD_EDGE_HIDE_2S:
+            g_app.cfg.edge_hide_ms = 2000; need_save = true; break;
+        case CMD_EDGE_HIDE_3S:
+            g_app.cfg.edge_hide_ms = 3000; need_save = true; break;
+        case CMD_EDGE_HIDE_5S:
+            g_app.cfg.edge_hide_ms = 5000; need_save = true; break;
+        case CMD_EDGE_HIDE_10S:
+            g_app.cfg.edge_hide_ms = 10000; need_save = true; break;
+        case CMD_EDGE_HIDE_CUSTOM: {
+            double def_s = (g_app.cfg.edge_hide_ms > 0) ? ((double)g_app.cfg.edge_hide_ms / 1000.0) : 3.0;
+            double val = def_s;
+            if (show_custom_seconds_dialog(
+                    L"自定义贴边自动收起时间",
+                    L"鼠标移开后浮窗自动贴边收起的秒数（0 表示关闭，范围 0.5 ~ 300 秒）：",
+                    def_s, 0.5, 300.0, true, &val)) {
+                g_app.cfg.edge_hide_ms = (val < 1e-6) ? 0 : (int)lround(val * 1000.0);
+                if (g_app.cfg.edge_hide_ms == 0) expand_dock_instant();
+                need_save = true;
+            }
+            break;
+        }
+        case CMD_CARD_HIDE_05S:
+            g_app.cfg.card_hide_ms = 500; need_save = true; break;
+        case CMD_CARD_HIDE_1S:
+            g_app.cfg.card_hide_ms = 1000; need_save = true; break;
+        case CMD_CARD_HIDE_2S:
+            g_app.cfg.card_hide_ms = 2000; need_save = true; break;
+        case CMD_CARD_HIDE_3S:
+            g_app.cfg.card_hide_ms = 3000; need_save = true; break;
+        case CMD_CARD_HIDE_5S:
+            g_app.cfg.card_hide_ms = 5000; need_save = true; break;
+        case CMD_CARD_HIDE_CUSTOM: {
+            double def_s = (double)g_app.cfg.card_hide_ms / 1000.0;
+            double val = def_s;
+            if (show_custom_seconds_dialog(
+                    L"自定义详情卡片隐藏时间",
+                    L"鼠标移开后详情卡片自动隐藏的秒数（支持小数如 0.5，范围 0.1 ~ 60 秒）：",
+                    def_s, 0.1, 60.0, false, &val)) {
+                g_app.cfg.card_hide_ms = (int)lround(val * 1000.0);
+                need_save = true;
+            }
+            break;
+        }
+        case CMD_VIS_CODEX:
+        case CMD_VIS_ANTIGRAVITY:
+        case CMD_VIS_CLAUDE: {
+            int idx = (cmd == CMD_VIS_CODEX) ? PROV_CODEX :
+                      (cmd == CMD_VIS_ANTIGRAVITY) ? PROV_ANTIGRAVITY : PROV_CLAUDE;
+            int cnt = (g_app.cfg.visible[0] ? 1 : 0) + (g_app.cfg.visible[1] ? 1 : 0) + (g_app.cfg.visible[2] ? 1 : 0);
+            if (!g_app.cfg.visible[idx] || cnt > 1) {
+                g_app.cfg.visible[idx] = !g_app.cfg.visible[idx];
+                need_save = need_relayout = true;
+            }
+            break;
+        }
+        case CMD_INTERVAL_60:
+            g_app.cfg.refresh_secs = 60;  reset_refresh_timer(); need_save = true; break;
+        case CMD_INTERVAL_120:
+            g_app.cfg.refresh_secs = 120; reset_refresh_timer(); need_save = true; break;
+        case CMD_INTERVAL_300:
+            g_app.cfg.refresh_secs = 300; reset_refresh_timer(); need_save = true; break;
+        case CMD_TOGGLE_AUTOSTART: {
+            bool cur = config_is_autostart_enabled();
+            config_set_autostart(!cur);
+            break;
+        }
+        case CMD_OPEN_CONFIG_DIR: {
+            wchar_t ini[MAX_PATH * 2] = {0};
+            config_get_ini_path(ini, MAX_PATH * 2);
+            wchar_t *sl = wcsrchr(ini, L'\\');
+            if (sl) *sl = L'\0';
+            ShellExecuteW(NULL, L"open", ini, NULL, NULL, SW_SHOWNORMAL);
+            break;
+        }
+        case CMD_EXIT:
+            DestroyWindow(g_app.hwnd_dock);
+            break;
+        default:
+            break;
+    }
+
+    /* If user just enabled edge auto-collapse from OFF and dock isn't near an edge, snap it cleanly */
+    if (prev_edge_hide == 0 && g_app.cfg.edge_hide_ms > 0 && !g_app.dock_hidden && g_app.hwnd_dock) {
+        expand_dock_instant();
+        RECT drc;
+        GetWindowRect(g_app.hwnd_dock, &drc);
+        if (detect_dock_edge(drc.left, drc.top, g_app.dock_layout.width, g_app.dock_layout.height) == EDGE_NONE) {
+            snap_dock_to_nearest_edge(g_app.hwnd_dock);
+            need_save = true;
+        }
+    }
+
+    if (need_relayout) apply_dock_geometry(true, 0);
+    if (need_save) config_save(&g_app.cfg);
+    g_app.menu_open = false;
+    g_app.dock_leave_tick = 0;
+}
+
+/* ============================================================================
+ * Card Window Proc
+ * ============================================================================ */
+
+static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_MOUSEMOVE: {
+            if (!g_app.tracking_card) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                g_app.tracking_card = true;
+            }
+            g_app.card_leave_tick = 0;
+
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            bool hr = PtInRect(&g_app.card_layout.refresh_btn_rect, pt) != 0;
+            if (hr != g_app.hover_card_refresh) {
+                g_app.hover_card_refresh = hr;
+                repaint_card();
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            g_app.tracking_card = false;
+            if (g_app.hover_card_refresh) {
+                g_app.hover_card_refresh = false;
+                repaint_card();
+            }
+            if (g_app.card_visible && g_app.card_leave_tick == 0) {
+                g_app.card_leave_tick = GetTickCount64();
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (PtInRect(&g_app.card_layout.refresh_btn_rect, pt)) {
+                trigger_async_fetch(true);
+                repaint_card();
+            } else {
+                hide_card();
+            }
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            POINT pt = {0};
+            if (GetCursorPos(&pt)) show_context_menu(g_app.hwnd_dock, pt);
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* ============================================================================
+ * Main Dock Window Proc
+ * ============================================================================ */
+
+static int hit_test_ring(POINT pt) {
+    for (int i = 0; i < g_app.dock_layout.visible_count; i++) {
+        if (PtInRect(&g_app.dock_layout.ring_rects[i], pt)) return i;
+    }
+    return -1;
+}
+
+/* Check whether the cursor is currently inside the active trigger zone or the popup card.
+   If the overview card was opened via the 3-dot grip, moving off the 3 dots (unless entering
+   the card itself or a specific ring) begins the 500ms hide countdown immediately. */
+static bool cursor_keeps_card_open(void) {
+    POINT pt = {0};
+    if (!GetCursorPos(&pt)) return false;
+
+    if (g_app.hwnd_card && g_app.card_visible) {
+        RECT crc;
+        GetWindowRect(g_app.hwnd_card, &crc);
+        if (PtInRect(&crc, pt)) return true;
+    }
+    if (g_app.hwnd_dock && IsWindowVisible(g_app.hwnd_dock)) {
+        RECT drc;
+        GetWindowRect(g_app.hwnd_dock, &drc);
+        if (PtInRect(&drc, pt)) {
+            POINT local = { pt.x - drc.left, pt.y - drc.top };
+            if (PtInRect(&g_app.dock_layout.grip_rect, local)) return true;
+            if (!g_app.card_from_grip && hit_test_ring(local) >= 0) return true;
+        }
+    }
+    return false;
+}
+
+static bool cursor_on_dock_or_card(void) {
+    POINT pt = {0};
+    if (!GetCursorPos(&pt)) return false;
+    if (g_app.hwnd_card && g_app.card_visible) {
+        RECT crc;
+        GetWindowRect(g_app.hwnd_card, &crc);
+        if (PtInRect(&crc, pt)) return true;
+    }
+    if (g_app.hwnd_dock && IsWindowVisible(g_app.hwnd_dock)) {
+        RECT drc;
+        GetWindowRect(g_app.hwnd_dock, &drc);
+        if (PtInRect(&drc, pt)) return true;
+    }
+    return false;
+}
+
+static void finish_drag_and_snap(HWND hwnd) {
+    RECT rc;
+    GetWindowRect(hwnd, &rc);
+    int nx = rc.left;
+    int ny = rc.top;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+
+    snap_dock_to_edges(&nx, &ny, w, h, true);
+    clamp_dock_to_workarea(&nx, &ny, w, h);
+    SetWindowPos(hwnd, NULL, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    g_app.cfg.pos_x = nx;
+    g_app.cfg.pos_y = ny;
+    g_app.expanded_x = nx;
+    g_app.expanded_y = ny;
+    g_app.dock_leave_tick = 0;
+    config_save(&g_app.cfg);
+}
+
+static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_app.wm_taskbar_created && msg == g_app.wm_taskbar_created) {
+        tray_add_or_update(true);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_APP_SHOW_DOCK:
+            g_app.dock_hidden = false;
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            expand_dock_instant();
+            repaint_dock();
+            show_card_from_tray();
+            return 0;
+
+        case WM_APP_QUOTA_READY:
+            if (!g_app.dock_hidden) repaint_dock();
+            if (g_app.card_visible) repaint_card();
+            tray_add_or_update(false);
+            return 0;
+
+        case WM_APP_TRAY: {
+            UINT ev = LOWORD(lp);
+            if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                POINT pt = {0};
+                if (GetCursorPos(&pt)) show_context_menu(hwnd, pt);
+            } else if (ev == WM_LBUTTONUP) {
+                if (g_app.dock_hidden) {
+                    g_app.dock_hidden = false;
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    repaint_dock();
+                }
+                if (g_app.card_visible) {
+                    hide_card();
+                } else {
+                    expand_dock_instant();
+                    show_card_from_tray();
+                }
+            } else if (ev == WM_LBUTTONDBLCLK) {
+                trigger_async_fetch(true);
+            }
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            UINT new_dpi = HIWORD(wp);
+            if (new_dpi >= 72) {
+                apply_dock_geometry(true, new_dpi);
+            }
+            return 0;
+        }
+
+        case WM_DISPLAYCHANGE:
+            if (!g_app.dragging) apply_dock_geometry(true, 0);
+            return 0;
+
+        case WM_CAPTURECHANGED: {
+            bool was_dragging = g_app.dragging;
+            g_app.mouse_down = false;
+            g_app.dragging = false;
+            if (was_dragging) finish_drag_and_snap(hwnd);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            g_app.dock_leave_tick = 0;
+            if (g_app.dock_collapsed || (g_app.edge_animating && g_app.edge_anim_to > 0.5f)) {
+                start_edge_expand();
+                return 0;
+            }
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+
+            if (g_app.mouse_down && !(wp & MK_LBUTTON)) {
+                bool was_dragging = g_app.dragging;
+                g_app.mouse_down = false;
+                g_app.dragging = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (was_dragging) finish_drag_and_snap(hwnd);
+            }
+
+            if (g_app.mouse_down && !g_app.cfg.lock_position) {
+                POINT cur = {0};
+                if (!GetCursorPos(&cur)) return 0;
+                int dx = cur.x - g_app.drag_start_screen.x;
+                int dy = cur.y - g_app.drag_start_screen.y;
+                if (!g_app.dragging && (abs(dx) > 4 || abs(dy) > 4)) {
+                    g_app.dragging = true;
+                    hide_card();
+                }
+                if (g_app.dragging) {
+                    int nx = g_app.win_start_pos.x + dx;
+                    int ny = g_app.win_start_pos.y + dy;
+                    snap_dock_to_edges(&nx, &ny, g_app.dock_layout.width, g_app.dock_layout.height, false);
+                    SetWindowPos(hwnd, NULL, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                return 0;
+            }
+
+            if (!g_app.tracking_dock) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                g_app.tracking_dock = true;
+            }
+
+            int slot = hit_test_ring(pt);
+            bool on_grip = (slot < 0) && (PtInRect(&g_app.dock_layout.grip_rect, pt) != 0);
+
+            if (slot != g_app.hovered_slot || on_grip != g_app.hover_grip) {
+                g_app.hovered_slot = slot;
+                g_app.hover_grip = on_grip;
+                repaint_dock();
+
+                if (slot >= 0) {
+                    int prov = (int)g_app.dock_layout.order[slot];
+                    if (g_app.card_visible && !g_app.card_from_grip) {
+                        show_card(prov, false);
+                    } else {
+                        g_app.pending_hover_prov = prov;
+                        SetTimer(hwnd, TIMER_HOVER_SHOW, g_app.card_from_grip ? 220 : 110, NULL);
+                    }
+                } else if (on_grip) {
+                    if (g_app.card_visible && g_app.card_focus_prov == -1) {
+                        /* Already showing overview card: just cancel any pending hide countdown */
+                        g_app.card_from_grip = true;
+                        g_app.card_leave_tick = 0;
+                    } else if (g_app.card_visible) {
+                        show_card(-1, true);
+                    } else {
+                        g_app.pending_hover_prov = -1;
+                        SetTimer(hwnd, TIMER_HOVER_SHOW, 140, NULL);
+                    }
+                } else {
+                    KillTimer(hwnd, TIMER_HOVER_SHOW);
+                    if (g_app.card_visible && g_app.card_leave_tick == 0) {
+                        g_app.card_leave_tick = GetTickCount64();
+                    }
+                }
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            g_app.tracking_dock = false;
+            KillTimer(hwnd, TIMER_HOVER_SHOW);
+            if (g_app.hovered_slot != -1 || g_app.hover_grip) {
+                g_app.hovered_slot = -1;
+                g_app.hover_grip = false;
+                repaint_dock();
+            }
+            if (g_app.card_visible && g_app.card_leave_tick == 0) {
+                g_app.card_leave_tick = GetTickCount64();
+            }
+            if (!g_app.dock_collapsed && !g_app.card_visible && g_app.cfg.edge_hide_ms > 0 && g_app.dock_leave_tick == 0) {
+                g_app.dock_leave_tick = GetTickCount64();
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            if (g_app.dock_collapsed) {
+                start_edge_expand();
+                return 0;
+            }
+            if (g_app.edge_animating) expand_dock_instant();
+            if (!GetCursorPos(&g_app.drag_start_screen)) return 0;
+            g_app.mouse_down = true;
+            g_app.dragging = false;
+            RECT rc;
+            GetWindowRect(hwnd, &rc);
+            g_app.win_start_pos.x = rc.left;
+            g_app.win_start_pos.y = rc.top;
+            SetCapture(hwnd);
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            bool had_mouse_down = g_app.mouse_down;
+            bool was_dragging = g_app.dragging;
+            g_app.mouse_down = false;
+            g_app.dragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+
+            if (!had_mouse_down || g_app.dock_collapsed) return 0;
+            if (was_dragging) {
+                finish_drag_and_snap(hwnd);
+            } else {
+                POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                bool on_grip = (hit_test_ring(pt) < 0) && (PtInRect(&g_app.dock_layout.grip_rect, pt) != 0);
+                /* Click toggles full overview card; still auto-hides after configured card_hide_ms */
+                if (g_app.card_visible && g_app.card_focus_prov == -1) {
+                    hide_card();
+                } else {
+                    show_card(-1, on_grip);
+                }
+            }
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            POINT pt = {0};
+            if (GetCursorPos(&pt)) show_context_menu(hwnd, pt);
+            return 0;
+        }
+
+        case WM_TIMER:
+            if (wp == TIMER_AUTO_REFRESH) {
+                trigger_async_fetch(false);
+            } else if (wp == TIMER_CLOCK_REDRAW) {
+                /* Refresh pacing white dots (1% precision) and reset countdowns locally */
+                if (!g_app.dock_hidden) repaint_dock();
+                if (g_app.card_visible) repaint_card();
+            } else if (wp == TIMER_HOVER_SHOW) {
+                KillTimer(hwnd, TIMER_HOVER_SHOW);
+                if (g_app.edge_animating && g_app.edge_anim_to < 0.5f) {
+                    /* Dock is still sliding out: re-check right after animation finishes */
+                    SetTimer(hwnd, TIMER_HOVER_SHOW, 50, NULL);
+                } else if (!g_app.dragging && !g_app.dock_collapsed && !g_app.edge_animating) {
+                    POINT pt = {0};
+                    RECT drc;
+                    GetWindowRect(hwnd, &drc);
+                    if (GetCursorPos(&pt) && PtInRect(&drc, pt)) {
+                        POINT local = { pt.x - drc.left, pt.y - drc.top };
+                        int s = hit_test_ring(local);
+                        if (g_app.pending_hover_prov == -1 && s < 0 && PtInRect(&g_app.dock_layout.grip_rect, local)) {
+                            show_card(-1, true);
+                        } else if (s >= 0) {
+                            show_card((int)g_app.dock_layout.order[s], false);
+                        }
+                    }
+                }
+            } else if (wp == TIMER_CARD_GUARD) {
+                if (!g_app.card_visible) {
+                    KillTimer(hwnd, TIMER_CARD_GUARD);
+                } else if (cursor_keeps_card_open()) {
+                    g_app.card_leave_tick = 0;
+                    g_app.card_grace_until = 0;
+                } else {
+                    ULONGLONG now_tick = GetTickCount64();
+                    ULONGLONG hide_delay = (ULONGLONG)(g_app.cfg.card_hide_ms > 0 ? g_app.cfg.card_hide_ms : 500);
+                    if (g_app.card_grace_until && now_tick < g_app.card_grace_until) {
+                        /* Waiting for user to read/move cursor after tray click */
+                    } else if (g_app.card_leave_tick == 0) {
+                        g_app.card_leave_tick = now_tick;
+                    } else if (now_tick - g_app.card_leave_tick >= hide_delay) {
+                        hide_card();
+                    }
+                }
+            } else if (wp == TIMER_EDGE_GUARD) {
+                if (g_app.dock_hidden || g_app.menu_open || g_app.dragging || g_app.mouse_down) {
+                    g_app.dock_leave_tick = 0;
+                } else if (g_app.dock_collapsed) {
+                    POINT pt = {0};
+                    if (GetCursorPos(&pt)) {
+                        RECT crc;
+                        GetWindowRect(hwnd, &crc);
+                        /* Slight edge-side inflation so brushing the exact screen edge reliably wakes the dock */
+                        if (g_app.collapsed_edge == EDGE_LEFT)   crc.left   -= 4;
+                        if (g_app.collapsed_edge == EDGE_RIGHT)  crc.right  += 4;
+                        if (g_app.collapsed_edge == EDGE_TOP)    crc.top    -= 4;
+                        if (g_app.collapsed_edge == EDGE_BOTTOM) crc.bottom += 4;
+                        if (PtInRect(&crc, pt)) {
+                            start_edge_expand();
+                        }
+                    }
+                } else if (g_app.cfg.edge_hide_ms > 0 && !g_app.edge_animating) {
+                    if (g_app.card_visible || cursor_on_dock_or_card()) {
+                        g_app.dock_leave_tick = 0;
+                    } else {
+                        RECT drc;
+                        GetWindowRect(hwnd, &drc);
+                        DockEdge edge = detect_dock_edge(drc.left, drc.top,
+                                                         g_app.dock_layout.width, g_app.dock_layout.height);
+                        if (edge == EDGE_NONE) {
+                            g_app.dock_leave_tick = 0;
+                        } else {
+                            ULONGLONG now_tick = GetTickCount64();
+                            if (g_app.dock_leave_tick == 0) {
+                                g_app.dock_leave_tick = now_tick;
+                            } else if (now_tick - g_app.dock_leave_tick >= (ULONGLONG)g_app.cfg.edge_hide_ms) {
+                                start_edge_collapse(edge);
+                            }
+                        }
+                    }
+                }
+            } else if (wp == TIMER_EDGE_ANIM) {
+                if (!g_app.edge_animating) {
+                    KillTimer(hwnd, TIMER_EDGE_ANIM);
+                } else {
+                    ULONGLONG elapsed = GetTickCount64() - g_app.edge_anim_start;
+                    float u = (float)elapsed / EDGE_ANIM_DURATION_MS;
+                    if (u > 1.0f) u = 1.0f;
+                    float inv = 1.0f - u;
+                    float eased = 1.0f - inv * inv * inv; /* cubic ease-out */
+                    g_app.edge_anim_t = g_app.edge_anim_from + (g_app.edge_anim_to - g_app.edge_anim_from) * eased;
+
+                    if (u >= 1.0f) {
+                        KillTimer(hwnd, TIMER_EDGE_ANIM);
+                        g_app.edge_animating = false;
+                        g_app.edge_anim_t = g_app.edge_anim_to;
+                        if (g_app.edge_anim_to >= 0.99f) {
+                            int tw = 0, th = 0, tx = 0, ty = 0;
+                            render_calc_collapsed_size(g_app.collapsed_edge, g_app.dpi, &tw, &th);
+                            calc_collapsed_tab_pos(g_app.collapsed_edge,
+                                                   g_app.expanded_x, g_app.expanded_y,
+                                                   g_app.dock_layout.width, g_app.dock_layout.height,
+                                                   tw, th, &tx, &ty);
+                            g_app.dock_collapsed = true;
+                            g_app.collapsed_w = tw;
+                            g_app.collapsed_h = th;
+                            POINT tab_dst = { tx, ty };
+                            HWND insert_after = g_app.cfg.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+                            repaint_dock_at(&tab_dst);
+                            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        } else {
+                            g_app.collapsed_edge = EDGE_NONE;
+                            g_app.dock_leave_tick = 0;
+                            /* Sync hover highlight if cursor is already over a ring/grip when slide-out completes */
+                            POINT pt = {0};
+                            RECT drc;
+                            GetWindowRect(hwnd, &drc);
+                            if (GetCursorPos(&pt) && PtInRect(&drc, pt)) {
+                                POINT local = { pt.x - drc.left, pt.y - drc.top };
+                                int s = hit_test_ring(local);
+                                bool on_grip = (s < 0) && (PtInRect(&g_app.dock_layout.grip_rect, local) != 0);
+                                g_app.hovered_slot = s;
+                                g_app.hover_grip = on_grip;
+                                if (s >= 0) {
+                                    g_app.pending_hover_prov = (int)g_app.dock_layout.order[s];
+                                    SetTimer(hwnd, TIMER_HOVER_SHOW, 90, NULL);
+                                } else if (on_grip) {
+                                    g_app.pending_hover_prov = -1;
+                                    SetTimer(hwnd, TIMER_HOVER_SHOW, 110, NULL);
+                                }
+                            }
+                            repaint_dock();
+                        }
+                    } else {
+                        repaint_dock();
+                    }
+                }
+            }
+            return 0;
+
+        case WM_DESTROY:
+            InterlockedExchange(&g_app.exiting, 1);
+            KillTimer(hwnd, TIMER_AUTO_REFRESH);
+            KillTimer(hwnd, TIMER_CLOCK_REDRAW);
+            KillTimer(hwnd, TIMER_HOVER_SHOW);
+            KillTimer(hwnd, TIMER_CARD_GUARD);
+            KillTimer(hwnd, TIMER_EDGE_GUARD);
+            KillTimer(hwnd, TIMER_EDGE_ANIM);
+            tray_remove();
+            if (g_app.hwnd_card) {
+                DestroyWindow(g_app.hwnd_card);
+                g_app.hwnd_card = NULL;
+            }
+            g_app.hwnd_dock = NULL;
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* ============================================================================
+ * CLI Self-Test & Preview Export Helpers
+ * ============================================================================ */
+
+static void print_window_cli(FILE *out, const char *tag, const QuotaWindow *w, double now_s) {
+    if (!w->valid) {
+        fprintf(out, "    %-10s: (none)\n", tag);
+        return;
+    }
+    double pace = quota_pace_remaining_pct(w, now_s);
+    wchar_t cd[32] = {0};
+    format_reset_countdown(w->resets_at, now_s, cd, 32);
+    char *cd_u8 = wide_to_utf8(cd);
+    fprintf(out, "    %-10s: remaining=%3d%% (used=%.1f%%) pace_dot=%.1f%% reset=%s\n",
+            tag, w->remaining_percent, w->used_percent, pace, cd_u8 ? cd_u8 : "");
+    free(cd_u8);
+}
+
+static int run_cli_mode(int argc, LPWSTR *argv) {
+    bool do_test = false;
+    const wchar_t *preview_dir = NULL;
+    const wchar_t *log_file = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--test-fetch") == 0) do_test = true;
+        else if (wcscmp(argv[i], L"--preview") == 0 && i + 1 < argc) preview_dir = argv[++i];
+        else if (wcscmp(argv[i], L"--log") == 0 && i + 1 < argc) log_file = argv[++i];
+    }
+    if (!do_test && !preview_dir) return -1;
+
+    FILE *out = stdout;
+    if (log_file) {
+        out = _wfopen(log_file, L"wb");
+        if (!out) out = stdout;
+    } else {
+        HANDLE hstd = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD ftype = (hstd && hstd != INVALID_HANDLE_VALUE) ? GetFileType(hstd) : FILE_TYPE_UNKNOWN;
+        if (ftype == FILE_TYPE_UNKNOWN && AttachConsole(ATTACH_PARENT_PROCESS)) {
+            FILE *fp;
+            freopen_s(&fp, "CONOUT$", "w", stdout);
+            SetConsoleOutputCP(CP_UTF8);
+            out = stdout;
+        }
+    }
+
+    AppConfig cfg;
+    config_init_defaults(&cfg);
+    QuotaSnapshot snap;
+    providers_init_defaults(&snap);
+    providers_fetch_all(&snap, true);
+
+    double now_s = now_unix_secs();
+    const char *names[PROV_COUNT] = { "Codex", "Antigravity", "Claude" };
+    const char *states[4] = { "LOADING", "OK", "NO_AUTH", "ERROR" };
+
+    fprintf(out, "=== QuotaDock Live Fetch Check ===\n");
+    for (int i = 0; i < PROV_COUNT; i++) {
+        const ProviderQuota *pq = &snap.providers[i];
+        char *plan = wide_to_utf8(pq->plan_label);
+        char *src  = wide_to_utf8(pq->source_hint);
+        char *msg  = wide_to_utf8(pq->status_msg);
+        fprintf(out, "[%s] state=%s http=%d plan=%s source=%s msg=%s\n",
+                names[i], states[pq->state], pq->http_status,
+                plan ? plan : "", src ? src : "", msg ? msg : "");
+        free(plan); free(src); free(msg);
+        print_window_cli(out, "primary", &pq->primary, now_s);
+        print_window_cli(out, "secondary", &pq->secondary, now_s);
+        for (int g = 0; g < pq->group_count; g++) {
+            char *gn = wide_to_utf8(pq->groups[g].name);
+            fprintf(out, "    [Group: %s]\n", gn ? gn : "");
+            free(gn);
+            print_window_cli(out, "  5h", &pq->groups[g].primary, now_s);
+            print_window_cli(out, "  weekly", &pq->groups[g].secondary, now_s);
+        }
+    }
+
+    if (preview_dir) {
+        ULONG_PTR token = 0;
+        GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
+        if (GdiplusStartup(&token, &gsi, NULL) == GDIP_OK) {
+            svg_logos_init();
+            CreateDirectoryW(preview_dir, NULL);
+            render_save_preview_pngs(&cfg, &snap, preview_dir);
+            svg_logos_shutdown();
+            GdiplusShutdown(token);
+            char *p_u8 = wide_to_utf8(preview_dir);
+            fprintf(out, "Preview PNGs written to: %s\n", p_u8 ? p_u8 : "");
+            free(p_u8);
+        }
+    }
+    fflush(out);
+    if (log_file && out != stdout) fclose(out);
+    return 0;
+}
+
+/* ============================================================================
+ * Entry Point
+ * ============================================================================ */
+
+int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) {
+    (void)hprev; (void)cmdline; (void)show;
+    enable_per_monitor_dpi();
+
+    int argc = 0;
+    bool isolated = false;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        int cli_rc = run_cli_mode(argc, argv);
+        for (int i = 1; i < argc; i++) {
+            if (wcscmp(argv[i], L"--isolated") == 0) isolated = true;
+        }
+        LocalFree(argv);
+        if (cli_rc >= 0) return cli_rc;
+    }
+
+    /* Single-instance check (skipped in --isolated automated test mode) */
+    HANDLE hmutex = NULL;
+    if (!isolated) {
+        hmutex = CreateMutexW(NULL, TRUE, L"Local\\QuotaDock_SingleInstance_Mutex_v1");
+        if (hmutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND existing = FindWindowW(L"QuotaDockMainWnd", NULL);
+            if (existing) PostMessageW(existing, WM_APP_SHOW_DOCK, 0, 0);
+            CloseHandle(hmutex);
+            return 0;
+        }
+    }
+
+    memset(&g_app, 0, sizeof(g_app));
+    g_app.hinst = hinst;
+    g_app.isolated_mode = isolated;
+    g_app.hovered_slot = -1;
+    g_app.card_focus_prov = -1;
+    g_app.pending_hover_prov = -1;
+    g_app.wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    InitializeCriticalSection(&g_app.cs);
+
+    config_load(&g_app.cfg);
+    if (!isolated) config_sync_autostart_path();
+    providers_init_defaults(&g_app.snap);
+
+    ULONG_PTR gdip_token = 0;
+    GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
+    if (GdiplusStartup(&gdip_token, &gsi, NULL) != GDIP_OK) {
+        MessageBoxW(NULL, L"GDI+ 初始化失败。", APP_NAME_W, MB_ICONERROR);
+        DeleteCriticalSection(&g_app.cs);
+        if (hmutex) CloseHandle(hmutex);
+        return 1;
+    }
+    svg_logos_init();
+
+    g_app.hicon_app = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (g_app.hicon_app) {
+        g_app.owns_hicon = true;
+    } else {
+        g_app.hicon_app = LoadIconW(NULL, IDI_APPLICATION);
+        g_app.owns_hicon = false;
+    }
+
+    WNDCLASSEXW wc_dock = {
+        .cbSize = sizeof(wc_dock),
+        .lpfnWndProc = dock_wnd_proc,
+        .hInstance = hinst,
+        .hCursor = LoadCursorW(NULL, IDC_ARROW),
+        .lpszClassName = L"QuotaDockMainWnd"
+    };
+    RegisterClassExW(&wc_dock);
+
+    WNDCLASSEXW wc_card = {
+        .cbSize = sizeof(wc_card),
+        .lpfnWndProc = card_wnd_proc,
+        .hInstance = hinst,
+        .hCursor = LoadCursorW(NULL, IDC_ARROW),
+        .lpszClassName = L"QuotaDockCardWnd"
+    };
+    RegisterClassExW(&wc_card);
+
+    DWORD ex_dock = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                    (g_app.cfg.always_on_top ? WS_EX_TOPMOST : 0);
+    g_app.hwnd_dock = CreateWindowExW(ex_dock, L"QuotaDockMainWnd", APP_TITLE_W,
+                                      WS_POPUP, 0, 0, 64, 160, NULL, NULL, hinst, NULL);
+
+    DWORD ex_card = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+                    (g_app.cfg.always_on_top ? WS_EX_TOPMOST : 0);
+    g_app.hwnd_card = CreateWindowExW(ex_card, L"QuotaDockCardWnd", L"QuotaDockCard",
+                                      WS_POPUP, 0, 0, 344, 200, g_app.hwnd_dock, NULL, hinst, NULL);
+
+    if (!g_app.hwnd_dock || !g_app.hwnd_card) {
+        if (g_app.hwnd_card) DestroyWindow(g_app.hwnd_card);
+        if (g_app.hwnd_dock) DestroyWindow(g_app.hwnd_dock);
+        if (g_app.owns_hicon && g_app.hicon_app) DestroyIcon(g_app.hicon_app);
+        svg_logos_shutdown();
+        GdiplusShutdown(gdip_token);
+        DeleteCriticalSection(&g_app.cs);
+        if (hmutex) CloseHandle(hmutex);
+        return 1;
+    }
+
+    apply_dock_geometry(false, 0);
+    ShowWindow(g_app.hwnd_dock, SW_SHOWNOACTIVATE);
+    tray_add_or_update(true);
+
+    /* Start immediate background quota fetch + periodic timers */
+    trigger_async_fetch(true);
+    reset_refresh_timer();
+    SetTimer(g_app.hwnd_dock, TIMER_CLOCK_REDRAW, 5000, NULL);
+    SetTimer(g_app.hwnd_dock, TIMER_EDGE_GUARD, 100, NULL);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    InterlockedExchange(&g_app.exiting, 1);
+    bool worker_stopped = true;
+    if (g_app.fetch_thread) {
+        /* Give any in-flight HTTP call up to 1.5s to exit cleanly before releasing sync primitives */
+        if (WaitForSingleObject(g_app.fetch_thread, 1500) != WAIT_OBJECT_0) {
+            worker_stopped = false;
+        }
+        CloseHandle(g_app.fetch_thread);
+        g_app.fetch_thread = NULL;
+    }
+
+    if (g_app.owns_hicon && g_app.hicon_app) {
+        DestroyIcon(g_app.hicon_app);
+        g_app.hicon_app = NULL;
+    }
+    svg_logos_shutdown();
+    GdiplusShutdown(gdip_token);
+    if (worker_stopped) {
+        DeleteCriticalSection(&g_app.cs);
+    }
+    if (hmutex) CloseHandle(hmutex);
+    return (int)msg.wParam;
+}

@@ -1,0 +1,21 @@
+# Build & release outputs
+build/
+dist/
+
+# Portable runtime config & logs
+*.ini
+*.log
+*.tmp
+.quotadock_write_test.tmp
+
+# Compiled artifacts
+*.o
+*.obj
+*.exe
+*.zip
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
