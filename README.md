@@ -1,7 +1,7 @@
 # QuotaDock
 
-[![Build Windows Portable](https://github.com/Govern-joy/QuotaDock/actions/workflows/build.yml/badge.svg)](https://github.com/Govern-joy/QuotaDock/actions/workflows/build.yml)
-[![Latest Release](https://img.shields.io/github/v/release/Govern-joy/QuotaDock)](https://github.com/Govern-joy/QuotaDock/releases/latest)
+[![Build Windows Portable](https://github.com/Mangoboxdev/QuotaDock/actions/workflows/build.yml/badge.svg)](https://github.com/Mangoboxdev/QuotaDock/actions/workflows/build.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Mangoboxdev/QuotaDock)](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 面向 Windows 的纯 **C11** 轻量便携版 AI 订阅额度桌面浮窗，实时查看 **Codex**、**反重力 (Antigravity)**、**Claude** 三大订阅的 5 小时滚动窗口与每周配额，内置「匀速建议剩余线白点」、四边实时磁吸、贴边自动收起与开机自启。
@@ -16,7 +16,7 @@
 
 ## 核心特性
 
-- **极简纯 C11、零外部依赖**：单文件 `QuotaDock.exe` 仅约 **236 KB**，运行内存约 **16 MB**，仅调用 Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager`，无需 .NET、Node.js 或 Electron。
+- **极简纯 C11、零外部依赖**：单文件 `QuotaDock.exe` 仅约 **166 KB**，运行内存约 **16 MB**，仅调用 Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager`，无需 .NET、Node.js 或 Electron。
 - **便携免安装**：所有配置保存在程序同目录 `QuotaDock.ini`，复制到任意路径或 U 盘即开即用。
 - **上下双圆弧 + 1% 精度建议用量白点**：
   - **上弧**：5 小时滚动窗口剩余额度（从左 `0%` → 右 `100%`）
@@ -32,7 +32,7 @@
 
 ## 下载与使用
 
-前往 [**Releases 页面**](https://github.com/Govern-joy/QuotaDock/releases/latest) 下载 `QuotaDock-Portable-win64.zip`（或直接下载单文件 `QuotaDock.exe`），解压后双击运行即可。
+前往 [**Releases 页面**](https://github.com/Mangoboxdev/QuotaDock/releases/latest) 下载 `QuotaDock-Portable-win64.zip`（或直接下载单文件 `QuotaDock.exe`），解压后双击运行即可。
 
 ### 交互说明
 
