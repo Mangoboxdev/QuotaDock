@@ -50,6 +50,8 @@ typedef struct {
     int    remaining_percent;  /* 0 .. 100 (rounded 100 - used) */
     int    duration_mins;      /* 300 (5h), 10080 (7d), 43200 (30d), or 0 if unknown */
     double resets_at;          /* Unix timestamp in seconds, 0 if unknown */
+    double cache_expires_at;   /* Raw reset when the display countdown is suppressed */
+    bool   cached;             /* Previous observation retained after a partial or failed read */
     wchar_t label[MAX_LABEL_LEN];
     wchar_t extra[32];         /* Optional short tag e.g. "92/200" or "不限量" */
 } QuotaWindow;
@@ -218,7 +220,7 @@ static inline double quota_pace_remaining_pct(const QuotaWindow *w, double now_s
 
 /* A dated cache entry can be used until its reset. Entries without a reset are not reusable. */
 static inline bool quota_window_is_unexpired(const QuotaWindow *w, double now_secs) {
-    return w && w->valid && w->resets_at > now_secs;
+    return w && w->valid && (w->cache_expires_at > 0.0 ? w->cache_expires_at : w->resets_at) > now_secs;
 }
 
 /* A partial fallback may fill a missing window using a dated snapshot of the same group. */
@@ -227,9 +229,11 @@ static inline void quota_merge_cached_group_windows(QuotaGroup *current, const Q
     if (!current || !previous || wcscmp(current->name, previous->name) != 0) return;
     if (!current->primary.valid && quota_window_is_unexpired(&previous->primary, now_secs)) {
         current->primary = previous->primary;
+        current->primary.cached = true;
     }
     if (!current->secondary.valid && quota_window_is_unexpired(&previous->secondary, now_secs)) {
         current->secondary = previous->secondary;
+        current->secondary.cached = true;
     }
 }
 

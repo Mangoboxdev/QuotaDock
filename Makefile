@@ -10,6 +10,9 @@ OBJS = $(SRCS:src/%.c=build/%.o) build/app_res.o
 TARGET = build/QuotaDock.exe
 TEST_TARGET = build/tests/test_core.exe
 TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o build/deepseek_budget.o
+AGY_TEST_TARGET = build/tests/test_antigravity.exe
+AGY_TEST_OBJS = build/providers.o build/http_win.o build/json_min.o build/util.o build/deepseek_budget.o
+AGY_TEST_WRAPS = -Wl,--wrap=http_win_send,--wrap=credman_read_utf8,--wrap=get_user_home_w,--wrap=now_unix_secs
 
 ifeq ($(strip $(shell echo $$0)),$$0)
   MKDIR_BUILD = @if not exist build mkdir build
@@ -23,8 +26,9 @@ endif
 
 all: $(TARGET)
 
-test: $(TEST_TARGET)
+test: $(TEST_TARGET) $(AGY_TEST_TARGET)
 	./$(TEST_TARGET)
+	./$(AGY_TEST_TARGET)
 
 build:
 	$(MKDIR_BUILD)
@@ -46,6 +50,9 @@ $(TARGET): $(OBJS)
 
 $(TEST_TARGET): tests/test_core.c $(TEST_OBJS) | build/tests
 	$(CC) $(CFLAGS) $^ $(LIBS) -o $@
+
+$(AGY_TEST_TARGET): tests/test_antigravity.c $(AGY_TEST_OBJS) | build/tests
+	$(CC) $(CFLAGS) $^ $(AGY_TEST_WRAPS) $(LIBS) -o $@
 
 clean:
 	$(RM_BUILD)

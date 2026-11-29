@@ -57,7 +57,7 @@
 | 平台 | 自动识别来源 | 数据接口与指标 |
 | --- | --- | --- |
 | **Codex** | `%CODEX_HOME%\auth.json` 或 `%USERPROFILE%\.codex\auth.json` | `chatgpt.com/backend-api/wham/usage`（5 小时 + 每周） |
-| **反重力 (Antigravity)** | Windows 凭据管理器 `gemini:antigravity` / `~/.gemini/...` + 本地守护进程 `hub_*.json` 非破坏性兜底 | Cloud Code Assist `retrieveUserQuotaSummary`（Gemini & Claude/GPT 5 小时 + 每周） |
+| **反重力 (Antigravity)** | Windows 凭据管理器 `gemini:antigravity` / `~/.gemini/...` 或已登录的本地客户端 | 云端或本地客户端的完整额度汇总（Gemini 和 Claude/GPT 5 小时及每周） |
 | **Claude** | `CLAUDE_CODE_OAUTH_TOKEN` → Windows 凭据管理器 `Claude Code-credentials` → `~/.claude/.credentials.json` | `api.anthropic.com/api/oauth/usage`（5 小时 + 每周 + Sonnet/Opus） |
 | **GitHub Copilot** | `COPILOT_GITHUB_TOKEN` → Windows 凭据管理器（`copilot-cli` / `gh:github.com`）→ `github-copilot/{apps,hosts}.json` → `GH_TOKEN` / `GITHUB_TOKEN` | `api.github.com/copilot_internal/user`（月度高级请求剩余比例、次数与重置日） |
 | **DeepSeek** | `~/.dsh/.credentials.yaml`（DeepSeek Harness 平台登录态）→ `DEEPSEEK_API_KEY` | `platform.deepseek.com/api/v0/users/get_user_summary` & `api.deepseek.com/user/balance`（CNY/USD 充值与赠送余额） |

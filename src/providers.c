@@ -399,8 +399,9 @@ void providers_fetch_codex(ProviderQuota *out, bool force) {
  *    Primary:  Windows CredMan "gemini:antigravity" (or oauth files)
  *              -> cloudcode-pa.googleapis.com:loadCodeAssist
  *              -> daily-cloudcode-pa.googleapis.com:retrieveUserQuotaSummary
- *    Fallback: ~/.gemini/antigravity/daemon/hub_*.json (live PID)
- *              -> http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetUserStatus
+ *    Local:    ~/.gemini/antigravity/daemon/hub_*.json (live PID)
+ *              -> RetrieveUserQuotaSummary for both periods
+ *              -> GetUserStatus for the plan and as a legacy quota fallback
  * ============================================================================ */
 
 enum {
@@ -417,7 +418,7 @@ static void keep_tightest_antigravity_window(QuotaWindow *window, const QuotaWin
     }
 }
 
-static char *extract_agy_token_from_json(const char *raw, bool allow_expired) {
+static char *extract_agy_token_from_json(const char *raw, bool *has_credentials) {
     if (!raw) return NULL;
     JsonVal *doc = json_parse(raw);
     if (!doc) return NULL;
@@ -440,8 +441,9 @@ static char *extract_agy_token_from_json(const char *raw, bool allow_expired) {
 
     char *result = NULL;
     if (tok && *tok) {
+        *has_credentials = true;
         double now = now_unix_secs();
-        if (allow_expired || expiry_secs <= 0.0 || expiry_secs > now + 30.0) {
+        if (expiry_secs <= 0.0 || expiry_secs > now) {
             result = _strdup(tok);
         }
     }
@@ -449,15 +451,13 @@ static char *extract_agy_token_from_json(const char *raw, bool allow_expired) {
     return result;
 }
 
-static char *load_antigravity_access_token(void) {
+static char *load_antigravity_access_token(bool *has_credentials) {
     /* 1. Windows Credential Manager "gemini:antigravity" (Antigravity 2.x default) */
     char *cred_raw = credman_read_utf8(L"gemini:antigravity");
     if (cred_raw) {
-        char *tok = extract_agy_token_from_json(cred_raw, false);
-        if (tok) {
-            free(cred_raw);
-            return tok;
-        }
+        char *tok = extract_agy_token_from_json(cred_raw, has_credentials);
+        free(cred_raw);
+        if (tok) return tok;
     }
 
     /* 2. OpenBot / Antigravity app-data token file */
@@ -468,43 +468,50 @@ static char *load_antigravity_access_token(void) {
         p1[MAX_PATH * 2 - 1] = L'\0';
         char *raw = read_file_all_w(p1, 128 * 1024);
         if (raw) {
-            char *tok = extract_agy_token_from_json(raw, false);
+            char *tok = extract_agy_token_from_json(raw, has_credentials);
             free(raw);
-            if (tok) {
-                free(cred_raw);
-                return tok;
-            }
+            if (tok) return tok;
         }
         /* 3. ~/.gemini/oauth_creds.json */
         _snwprintf(p1, MAX_PATH * 2, L"%ls\\.gemini\\oauth_creds.json", home);
         p1[MAX_PATH * 2 - 1] = L'\0';
         raw = read_file_all_w(p1, 128 * 1024);
         if (raw) {
-            char *tok = extract_agy_token_from_json(raw, false);
+            char *tok = extract_agy_token_from_json(raw, has_credentials);
             free(raw);
-            if (tok) {
-                free(cred_raw);
-                return tok;
-            }
+            if (tok) return tok;
         }
-    }
-
-    /* 4. Graceful fallback: try CredMan token even if just past local expiry clock (clock skew / grace window) */
-    if (cred_raw) {
-        char *tok = extract_agy_token_from_json(cred_raw, true);
-        free(cred_raw);
-        if (tok) return tok;
     }
     return NULL;
 }
+
+static void set_antigravity_result(ProviderQuota *out, const char *plan, const wchar_t *source) {
+    if (plan && *plan && _stricmp(plan, "Antigravity") != 0) {
+        utf8_to_wide_buf(plan, out->plan_label, ARRAYSIZE(out->plan_label));
+    } else {
+        wcscpy(out->plan_label, L"Google AI");
+    }
+    out->state = STATE_OK;
+    out->http_status = 200;
+    out->last_updated = time(NULL);
+    wcsncpy(out->source_hint, source, ARRAYSIZE(out->source_hint) - 1);
+    out->source_hint[ARRAYSIZE(out->source_hint) - 1] = L'\0';
+    out->status_msg[0] = L'\0';
+}
+
+static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary, double requested_at);
 
 static char   s_agy_cached_project[256] = {0};
 static char   s_agy_cached_tier[64]     = {0};
 static time_t s_agy_cached_at           = 0;
 
-static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
-    char *access_token = load_antigravity_access_token();
-    if (!access_token) return false;
+static bool fetch_antigravity_cloud(ProviderQuota *out, bool force,
+                                    bool *has_credentials, bool *expired) {
+    char *access_token = load_antigravity_access_token(has_credentials);
+    if (!access_token) {
+        *expired = *has_credentials;
+        return false;
+    }
 
     wchar_t *wtoken = utf8_to_wide(access_token);
     free(access_token);
@@ -641,13 +648,15 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
 
     free(headers);
     if (!j2) return false;
+    bool found = apply_antigravity_summary(out, j2, requested_at);
+    json_free(j2);
+    if (found) set_antigravity_result(out, tier_buf, L"Cloud Code Assist");
+    return found;
+}
 
-    const JsonVal *groups = json_get(j2, "groups");
+static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary, double requested_at) {
+    const JsonVal *groups = json_get(summary, "groups");
     size_t n_groups = json_len(groups);
-    if (n_groups == 0) {
-        json_free(j2);
-        return false;
-    }
 
     QuotaGroup parsed[MAX_GROUPS];
     int gcount = 0;
@@ -679,6 +688,7 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
             bool has_frac = json_as_num(json_get(bk, "remainingFraction"), &rem_frac);
             const char *reset_str = json_as_str(json_get(bk, "resetTime"));
             double reset_ts = reset_str ? parse_iso8601_utc(reset_str) : 0.0;
+            double cache_expires_at = reset_ts;
             bool disabled = false;
             json_as_bool(json_get(bk, "disabled"), &disabled);
 
@@ -717,6 +727,7 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
             double used_pct = 100.0 - rem_frac * 100.0;
             QuotaWindow w;
             set_window(&w, used_pct, dur_mins, reset_ts, NULL);
+            w.cache_expires_at = cache_expires_at;
 
             QuotaWindow *dst = (dur_mins == AGY_SHORT_MINS) ? &qg.primary : &qg.secondary;
             keep_tightest_antigravity_window(dst, &w);
@@ -736,8 +747,6 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
             parsed[gcount++] = qg;
         }
     }
-    json_free(j2);
-
     if (gcount == 0) return false;
 
     int sel = (gemini_idx >= 0) ? gemini_idx : tightest_idx;
@@ -746,18 +755,6 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
     out->group_count = gcount;
     for (int i = 0; i < gcount; i++) out->groups[i] = parsed[i];
 
-    if (tier_buf[0] && _stricmp(tier_buf, "Antigravity") != 0) {
-        utf8_to_wide_buf(tier_buf, out->plan_label, 64);
-    } else {
-        wcsncpy(out->plan_label, L"Google AI", 63);
-        out->plan_label[63] = L'\0';
-    }
-
-    out->http_status = 200;
-    out->state = STATE_OK;
-    out->last_updated = time(NULL);
-    wcsncpy(out->source_hint, L"Cloud Code Assist", 63);
-    out->status_msg[0] = L'\0';
     return true;
 }
 
@@ -772,6 +769,10 @@ static int cmp_hub_desc(const void *a, const void *b) {
     if (hb->mtime > ha->mtime) return 1;
     if (hb->mtime < ha->mtime) return -1;
     return 0;
+}
+
+static const char *antigravity_plan_name(const JsonVal *user_status) {
+    return json_as_str(json_get(json_get(json_get(user_status, "planStatus"), "planInfo"), "planName"));
 }
 
 static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *user_status,
@@ -789,8 +790,7 @@ static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *us
         }
     }
 
-    const char *plan = json_as_str(json_get(json_get(json_get(user_status, "planStatus"),
-                                                    "planInfo"), "planName"));
+    const char *plan = antigravity_plan_name(user_status);
     bool weekly_only = plan && (_stricmp(plan, "Free") == 0 || _stricmp(plan, "Plus") == 0 ||
                                _stricmp(plan, "Google AI Plus") == 0);
     const JsonVal *models = json_get(json_get(user_status, "cascadeModelConfigData"), "clientModelConfigs");
@@ -807,6 +807,7 @@ static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *us
 
         const char *reset = json_as_str(json_get(info, "resetTime"));
         double resets_at = parse_iso8601_utc(reset);
+        double cache_expires_at = resets_at;
         double remaining = 0.0;
         /* An exhausted Proto3 bucket can omit its zero-valued remainingFraction. */
         if (!json_as_num(json_get(info, "remainingFraction"), &remaining) && resets_at <= 0.0) continue;
@@ -832,6 +833,7 @@ static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *us
         QuotaWindow window;
         set_window(&window, 100.0 - remaining * 100.0, duration, resets_at,
                    duration == 0 ? L"长周期" : NULL);
+        window.cache_expires_at = cache_expires_at;
         QuotaWindow *destination = long_window ? &groups[group].secondary : &groups[group].primary;
         keep_tightest_antigravity_window(destination, &window);
     }
@@ -849,15 +851,28 @@ static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *us
     out->group_count = count;
     out->primary = groups[0].primary;
     out->secondary = groups[0].secondary;
-    if (plan && *plan) utf8_to_wide_buf(plan, out->plan_label, 64);
-    else wcsncpy(out->plan_label, L"Google AI", 63);
-    out->plan_label[63] = L'\0';
-    out->state = STATE_OK;
-    out->http_status = 200;
-    out->last_updated = time(NULL);
-    wcsncpy(out->source_hint, L"本地客户端", 63);
-    out->status_msg[0] = L'\0';
+    set_antigravity_result(out, plan, L"本地客户端");
     return true;
+}
+
+static JsonVal *fetch_antigravity_local_rpc(const wchar_t *path, const wchar_t *headers,
+                                          double http_port, double https_port) {
+    static const char body[] = "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\"}}";
+    const double ports[] = {http_port, https_port};
+    for (size_t i = 0; i < ARRAYSIZE(ports); i++) {
+        if (!(ports[i] >= 1.0 && ports[i] <= 65535.0)) continue;
+        HttpRequest request = {
+            .method = L"POST", .host = L"127.0.0.1", .port = (uint16_t)ports[i],
+            .use_tls = i == 1, .ignore_tls_err = i == 1, .bypass_proxy = true,
+            .path = path, .headers = headers, .body = body, .body_len = sizeof(body) - 1, .timeout_ms = 3000
+        };
+        HttpResponse response = {0};
+        bool ok = http_win_send(&request, &response);
+        JsonVal *document = ok && response.status_code == 200 && response.body ? json_parse(response.body) : NULL;
+        http_response_free(&response);
+        if (document) return document;
+    }
+    return NULL;
 }
 
 static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
@@ -937,55 +952,97 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
         headers[511] = L'\0';
         free(wcsrf);
 
-        const char *req_body = "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\"}}";
-        HttpResponse resp = {0};
-        bool got_200 = false;
+        JsonVal *summary = fetch_antigravity_local_rpc(
+            L"/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary", headers, http_p, https_p);
+        found = apply_antigravity_summary(out, json_get(summary, "response"), now_unix_secs());
+        json_free(summary);
 
-        if (http_p >= 1.0 && http_p <= 65535.0) {
-            HttpRequest r = {
-                .method = L"POST", .host = L"127.0.0.1", .port = (uint16_t)http_p,
-                .use_tls = false, .ignore_tls_err = false, .bypass_proxy = true,
-                .path = L"/exa.language_server_pb.LanguageServerService/GetUserStatus",
-                .headers = headers, .body = req_body, .body_len = strlen(req_body), .timeout_ms = 3000
-            };
-            if (http_win_send(&r, &resp) && resp.status_code == 200 && resp.body) got_200 = true;
-            else http_response_free(&resp);
+        JsonVal *status = fetch_antigravity_local_rpc(
+            L"/exa.language_server_pb.LanguageServerService/GetUserStatus", headers, http_p, https_p);
+        const JsonVal *user = json_get(status, "userStatus");
+        if (found) {
+            set_antigravity_result(out, antigravity_plan_name(user), L"本地客户端");
+        } else {
+            found = apply_antigravity_local_status(out, user, now_unix_secs());
         }
-        if (!got_200 && https_p >= 1.0 && https_p <= 65535.0) {
-            HttpRequest r = {
-                .method = L"POST", .host = L"127.0.0.1", .port = (uint16_t)https_p,
-                .use_tls = true, .ignore_tls_err = true, .bypass_proxy = true,
-                .path = L"/exa.language_server_pb.LanguageServerService/GetUserStatus",
-                .headers = headers, .body = req_body, .body_len = strlen(req_body), .timeout_ms = 3000
-            };
-            if (http_win_send(&r, &resp) && resp.status_code == 200 && resp.body) got_200 = true;
-            else http_response_free(&resp);
-        }
-
-        if (!got_200) continue;
-
-        double requested_at = now_unix_secs();
-        JsonVal *doc = json_parse(resp.body);
-        http_response_free(&resp);
-        if (!doc) continue;
-
-        found = apply_antigravity_local_status(out, json_get(doc, "userStatus"), requested_at);
-        json_free(doc);
+        json_free(status);
         if (found) break;
     }
     free(entries);
     return found;
 }
 
+static int antigravity_fresh_windows(const ProviderQuota *quota) {
+    int count = 0;
+    for (int i = 0; i < quota->group_count; i++) {
+        const QuotaGroup *group = &quota->groups[i];
+        if (group->primary.valid && !group->primary.cached) count++;
+        if (group->secondary.valid && !group->secondary.cached) count++;
+    }
+    return count;
+}
+
+static void retain_antigravity_window(QuotaWindow *window, double now) {
+    window->valid = quota_window_is_unexpired(window, now);
+    window->cached = window->valid;
+}
+
+static bool retain_antigravity_cache(ProviderQuota *out) {
+    if (out->state != STATE_OK) return false;
+    double now = now_unix_secs();
+    int count = 0;
+    for (int i = 0; i < out->group_count; i++) {
+        QuotaGroup *group = &out->groups[i];
+        retain_antigravity_window(&group->primary, now);
+        retain_antigravity_window(&group->secondary, now);
+        if (group->primary.valid || group->secondary.valid) out->groups[count++] = *group;
+    }
+    out->group_count = count;
+    retain_antigravity_window(&out->primary, now);
+    retain_antigravity_window(&out->secondary, now);
+    if (count == 0) return false;
+    if (!out->primary.valid && !out->secondary.valid) {
+        out->primary = out->groups[0].primary;
+        out->secondary = out->groups[0].secondary;
+    }
+    wcscpy(out->source_hint, L"缓存");
+    return true;
+}
+
 void providers_fetch_antigravity(ProviderQuota *out, bool force) {
     if (!out) return;
-    if (fetch_antigravity_cloud(out, force)) return;
-    if (fetch_antigravity_local_daemon(out)) return;
-
-    if (out->state != STATE_OK) {
-        out->state = STATE_NO_AUTH;
-        wcsncpy(out->status_msg, L"未检测到 Antigravity 登录凭证或运行中服务", MAX_STATUS_LEN - 1);
+    bool has_credentials = false, expired = false;
+    ProviderQuota cloud = *out;
+    cloud.http_status = 0;
+    bool cloud_ok = fetch_antigravity_cloud(&cloud, force, &has_credentials, &expired);
+    int cloud_windows = cloud_ok ? antigravity_fresh_windows(&cloud) : 0;
+    if (cloud_ok && cloud_windows == 2 * cloud.group_count) {
+        *out = cloud;
+        return;
     }
+    if (fetch_antigravity_local_daemon(out) &&
+        (!cloud_ok || antigravity_fresh_windows(out) > cloud_windows)) return;
+    if (cloud_ok) {
+        *out = cloud;
+        return;
+    }
+    if (has_credentials && retain_antigravity_cache(out)) return;
+
+    out->http_status = cloud.http_status;
+    out->state = has_credentials ? STATE_ERROR : STATE_NO_AUTH;
+    out->primary = (QuotaWindow){0};
+    out->secondary = (QuotaWindow){0};
+    out->group_count = 0;
+    out->plan_label[0] = L'\0';
+    out->source_hint[0] = L'\0';
+    const wchar_t *message = L"未检测到反重力登录或运行中的客户端";
+    if (expired || cloud.http_status == 401 || cloud.http_status == 403) {
+        message = L"反重力登录不可用，请打开客户端后刷新";
+    } else if (has_credentials) {
+        message = L"暂时无法读取反重力额度";
+    }
+    wcsncpy(out->status_msg, message, MAX_STATUS_LEN - 1);
+    out->status_msg[MAX_STATUS_LEN - 1] = L'\0';
 }
 
 /* ============================================================================

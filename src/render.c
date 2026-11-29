@@ -835,7 +835,9 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
 
     /* 4. Reset countdown */
     wchar_t rst_buf[32] = {0};
-    if (w->resets_at > 0.0) {
+    if (w->cached) {
+        wcscpy(rst_buf, L"缓存");
+    } else if (w->resets_at > 0.0) {
         format_reset_countdown(w->resets_at, now_secs, rst_buf, 32);
     } else if (w->remaining_percent >= 100) {
         wcsncpy(rst_buf, L"满额", 31);
