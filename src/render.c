@@ -207,13 +207,11 @@ void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UI
     }
 }
 
-/* Draw a rounded progress arc with optional 1%-precision white pacing dot.
-   - Dual-window mode: 100 deg on top and 208 deg on the bottom
-   - Single-window / balance mode: 270 deg fuel-gauge dial (135 deg -> +270 deg, bottom 90 deg opening) */
-static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
-                           REAL cx, REAL cy, REAL radius, REAL stroke_w,
-                           const QuotaWindow *win, double now_secs,
-                           bool show_pace, REAL scale, REAL start_deg, REAL full_sweep) {
+/* Draw a rounded progress arc with an optional 1%-precision pacing dot. */
+static void draw_progress_arc(GpGraphics *g, const ThemePalette *pal,
+                              REAL cx, REAL cy, REAL radius, REAL stroke_w,
+                              double rem_exact, UsageTone tone, double pace_pct,
+                              REAL scale, REAL start_deg, REAL full_sweep) {
     const REAL dia = radius * 2.0f;
 
     /* Background arc track */
@@ -225,15 +223,9 @@ static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
         GdipDeletePen(track_pen);
     }
 
-    if (!win || !win->valid) return;
-
-    /* Exact remaining percentage (0.0 .. 100.0) so 1% increments match arc & white dot precisely */
-    double rem_exact = 100.0 - win->used_percent;
-    if (rem_exact < 0.0) rem_exact = 0.0;
     if (rem_exact > 100.0) rem_exact = 100.0;
 
     if (rem_exact > 0.2) {
-        UsageTone tone = quota_usage_tone(win->remaining_percent);
         ARGB arc_col = tone_color(pal, tone);
         GpPen *arc_pen = NULL;
         if (GdipCreatePen1(arc_col, stroke_w, UnitPixel, &arc_pen) == GDIP_OK) {
@@ -246,34 +238,43 @@ static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
         }
     }
 
-    /* Recommended-usage white pacing dot: quantized cleanly to 1% steps (0..100%)
-       with subpixel-accurate placement along the arc. */
-    if (show_pace) {
-        double pace_raw = quota_pace_remaining_pct(win, now_secs);
-        if (pace_raw >= 0.0) {
-            double pace_1pct = floor(pace_raw + 0.5); /* 1% step resolution */
-            if (pace_1pct < 0.0) pace_1pct = 0.0;
-            if (pace_1pct > 100.0) pace_1pct = 100.0;
+    if (pace_pct >= 0.0) {
+        double pace_1pct = fmin(100.0, floor(pace_pct + 0.5));
+        double deg = (double)start_deg + (double)full_sweep * (pace_1pct / 100.0);
+        double rad = deg * (M_PI / 180.0);
+        REAL px = cx + radius * (REAL)cos(rad);
+        REAL py = cy + radius * (REAL)sin(rad);
+        REAL dot_r = 1.75f * scale;
+        REAL halo_r = dot_r + 0.85f * scale;
 
-            double deg = (double)start_deg + (double)full_sweep * (pace_1pct / 100.0);
-            double rad = deg * (M_PI / 180.0);
-            REAL px = cx + radius * (REAL)cos(rad);
-            REAL py = cy + radius * (REAL)sin(rad);
-            REAL dot_r = 1.75f * scale;
-            REAL halo_r = dot_r + 0.85f * scale;
-
-            GpSolidFill *halo = NULL;
-            if (GdipCreateSolidFill(pal->pace_outline, &halo) == GDIP_OK) {
-                GdipFillEllipse(g, (GpBrush *)halo, px - halo_r, py - halo_r, halo_r * 2.0f, halo_r * 2.0f);
-                GdipDeleteBrush((GpBrush *)halo);
-            }
-            GpSolidFill *dot = NULL;
-            if (GdipCreateSolidFill(pal->pace_fill, &dot) == GDIP_OK) {
-                GdipFillEllipse(g, (GpBrush *)dot, px - dot_r, py - dot_r, dot_r * 2.0f, dot_r * 2.0f);
-                GdipDeleteBrush((GpBrush *)dot);
-            }
+        GpSolidFill *halo = NULL;
+        if (GdipCreateSolidFill(pal->pace_outline, &halo) == GDIP_OK) {
+            GdipFillEllipse(g, (GpBrush *)halo, px - halo_r, py - halo_r, halo_r * 2.0f, halo_r * 2.0f);
+            GdipDeleteBrush((GpBrush *)halo);
+        }
+        GpSolidFill *dot = NULL;
+        if (GdipCreateSolidFill(pal->pace_fill, &dot) == GDIP_OK) {
+            GdipFillEllipse(g, (GpBrush *)dot, px - dot_r, py - dot_r, dot_r * 2.0f, dot_r * 2.0f);
+            GdipDeleteBrush((GpBrush *)dot);
         }
     }
+}
+
+static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
+                           REAL cx, REAL cy, REAL radius, REAL stroke_w,
+                           const QuotaWindow *win, double now_secs,
+                           bool show_pace, REAL scale, REAL start_deg, REAL full_sweep) {
+    double remaining = win->valid ? 100.0 - win->used_percent : 0.0;
+    UsageTone tone = quota_usage_tone(win->remaining_percent);
+    double pace = show_pace && win->valid ? quota_pace_remaining_pct(win, now_secs) : -1.0;
+    draw_progress_arc(g, pal, cx, cy, radius, stroke_w, remaining, tone, pace,
+                      scale, start_deg, full_sweep);
+}
+
+static UsageTone deepseek_budget_tone(const DeepSeekBudgetView *budget) {
+    if (budget->over_budget) return TONE_CRITICAL;
+    if (budget->ahead_of_pace) return TONE_WARNING;
+    return TONE_NEUTRAL;
 }
 
 static void draw_dashed_arc(GpGraphics *g, ARGB color, REAL cx, REAL cy,
@@ -420,7 +421,7 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
         REAL arc_r  = 17.2f * s;
         REAL arc_sw = 3.0f * s;
 
-        bool has_any = pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid);
+        bool has_any = pq->state == STATE_OK && (pq->is_balance_mode || pq->primary.valid || pq->secondary.valid);
         /* Copilot can have two quota pools in the same monthly window. Keep the
            premium pool on the dial and show the other pool in the details.
            Antigravity keeps both tracks when a source only supplies one period. */
@@ -428,10 +429,15 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
                       (pid != PROV_ANTIGRAVITY && has_any &&
                        !(pq->primary.valid && pq->secondary.valid));
         if (has_any) {
-            if (single) {
+            if (pq->is_balance_mode) {
+                const DeepSeekBudgetView *budget = &pq->deepseek_budget;
+                double pace = cfg->show_pace_dots && budget->has_budget ? budget->marker_pct : -1.0;
+                draw_progress_arc(g, &pal, cx, cy, arc_r, arc_sw, budget->balance_pct,
+                                  deepseek_budget_tone(budget), pace, s, 135.0f, 270.0f);
+            } else if (single) {
                 const QuotaWindow *window = pq->secondary.valid ? &pq->secondary : &pq->primary;
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw, window, now_secs,
-                               cfg->show_pace_dots && !pq->is_balance_mode, s, 135.0f, 270.0f);
+                               cfg->show_pace_dots, s, 135.0f, 270.0f);
             } else {
                 /* Dual-window provider: top arc (5h / short) + bottom arc (weekly / long) */
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
@@ -537,6 +543,7 @@ void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int 
 static ARGB provider_worst_tone_color(const ThemePalette *pal, const ProviderQuota *pq) {
     if (!pq || pq->state == STATE_NO_AUTH || pq->state == STATE_LOADING) return pal->grip_dot;
     if (pq->state == STATE_ERROR) return pal->tone_critical;
+    if (pq->is_balance_mode) return tone_color(pal, deepseek_budget_tone(&pq->deepseek_budget));
     int worst = 100;
     bool any = false;
     if (pq->primary.valid)   { if (pq->primary.remaining_percent < worst)   worst = pq->primary.remaining_percent;   any = true; }
@@ -653,6 +660,10 @@ static int collect_card_providers(const AppConfig *cfg, const QuotaSnapshot *sna
     return quota_collect_shown_providers(cfg, snap, out);
 }
 
+static bool show_deepseek_budget_row(const DeepSeekBudgetView *budget) {
+    return budget->has_balance && budget->mode != DEEPSEEK_BUDGET_OFF;
+}
+
 static int count_provider_card_height_1x(const ProviderQuota *pq) {
     /* Header row for provider */
     int h = 24;
@@ -661,9 +672,7 @@ static int count_provider_card_height_1x(const ProviderQuota *pq) {
         return h;
     }
     if (pq->is_balance_mode) {
-        h += 24; /* Main currency balance row */
-        if (pq->balance_detail[0]) h += 18;
-        return h;
+        return h + 22 + (show_deepseek_budget_row(&pq->deepseek_budget) ? 22 : 0);
     }
     if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
         h += pq->group_count * (18 + 2 * 22);
@@ -768,6 +777,33 @@ static void draw_text_aligned(GpGraphics *g, const wchar_t *text, GpFont *font,
     GdipDeleteStringFormat(fmt);
 }
 
+static void draw_progress_bar(GpGraphics *g, const ThemePalette *pal, ARGB fill_col,
+                              double remaining_pct, double marker_pct, REAL bar_x, REAL bar_w,
+                              REAL y, REAL row_h, REAL s) {
+    REAL bar_h = 5.0f * s;
+    REAL bar_y = y + (row_h - bar_h) * 0.5f;
+    REAL bar_r = bar_h * 0.5f;
+
+    fill_round_rect(g, bar_x, bar_y, bar_w, bar_h, bar_r, pal->track_bar);
+
+    if (remaining_pct > 0.2) {
+        REAL fw = bar_w * (REAL)(fmin(remaining_pct, 100.0) / 100.0);
+        if (fw < bar_h) fw = bar_h;
+        fill_round_rect(g, bar_x, bar_y, fw, bar_h, bar_r, fill_col);
+    }
+
+    if (marker_pct >= 0.0) {
+        double pace_1pct = fmin(100.0, floor(marker_pct + 0.5));
+        REAL px = bar_x + bar_w * (REAL)(pace_1pct / 100.0);
+        REAL pw = 2.6f * s;
+        REAL ph = 10.0f * s;
+        REAL py = y + (row_h - ph) * 0.5f;
+        fill_round_rect(g, px - pw * 0.5f - 1.0f * s, py - 1.0f * s,
+                        pw + 2.0f * s, ph + 2.0f * s, (pw + 2.0f * s) * 0.5f, pal->pace_outline);
+        fill_round_rect(g, px - pw * 0.5f, py, pw, ph, pw * 0.5f, pal->pace_fill);
+    }
+}
+
 static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
                                 GpFont *font_sm, GpFont *font_sm_bold,
                                 const QuotaWindow *w, double now_secs, bool show_pace,
@@ -777,48 +813,13 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
     REAL rst_w = 58.0f * s;
     REAL gap   = 7.0f * s;
     REAL bar_x = left_x + lbl_w + gap;
-    REAL bar_w = content_w - lbl_w - pct_w - rst_w - gap * 3.0f;
-    if (bar_w < 30.0f * s) bar_w = 30.0f * s;
+    REAL bar_w = fmaxf(30.0f * s, content_w - lbl_w - pct_w - rst_w - gap * 3.0f);
 
-    /* 1. Window label (5小时 / 每周) */
     draw_text_aligned(g, w->label, font_sm, left_x, y, lbl_w, row_h, pal->text_muted, StringAlignmentNear);
-
-    /* 2. Horizontal bar + OpenBot pace marker */
-    REAL bar_h = 5.0f * s;
-    REAL bar_y = y + (row_h - bar_h) * 0.5f;
-    REAL bar_r = bar_h * 0.5f;
-
-    fill_round_rect(g, bar_x, bar_y, bar_w, bar_h, bar_r, pal->track_bar);
-
     UsageTone tone = quota_usage_tone(w->remaining_percent);
     ARGB fill_col = tone_color(pal, tone);
-
-    double rem_exact = 100.0 - w->used_percent;
-    if (rem_exact < 0.0) rem_exact = 0.0;
-    if (rem_exact > 100.0) rem_exact = 100.0;
-
-    if (rem_exact > 0.2) {
-        REAL fw = bar_w * (REAL)(rem_exact / 100.0);
-        if (fw < bar_h) fw = bar_h;
-        fill_round_rect(g, bar_x, bar_y, fw, bar_h, bar_r, fill_col);
-    }
-
-    if (show_pace) {
-        double pace_raw = quota_pace_remaining_pct(w, now_secs);
-        if (pace_raw >= 0.0) {
-            double pace_1pct = floor(pace_raw + 0.5); /* 1% step resolution */
-            if (pace_1pct < 0.0) pace_1pct = 0.0;
-            if (pace_1pct > 100.0) pace_1pct = 100.0;
-            REAL px = bar_x + bar_w * (REAL)(pace_1pct / 100.0);
-            REAL pw = 2.6f * s;
-            REAL ph = 10.0f * s;
-            REAL py = y + (row_h - ph) * 0.5f;
-            /* Contrast halo + crisp white vertical pill marker (OpenBot .account-usage-window-pace) */
-            fill_round_rect(g, px - pw * 0.5f - 1.0f * s, py - 1.0f * s,
-                            pw + 2.0f * s, ph + 2.0f * s, (pw + 2.0f * s) * 0.5f, pal->pace_outline);
-            fill_round_rect(g, px - pw * 0.5f, py, pw, ph, pw * 0.5f, pal->pace_fill);
-        }
-    }
+    double marker = show_pace ? quota_pace_remaining_pct(w, now_secs) : -1.0;
+    draw_progress_bar(g, pal, fill_col, 100.0 - w->used_percent, marker, bar_x, bar_w, y, row_h, s);
 
     /* 3. Remaining percent (or "不限量" when unlimited) */
     wchar_t pct_buf[24];
@@ -840,6 +841,46 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
         wcsncpy(rst_buf, L"满额", 31);
     }
     draw_text_aligned(g, rst_buf, font_sm, bar_x + bar_w + gap + pct_w + gap, y, rst_w, row_h, pal->text_muted, StringAlignmentFar);
+}
+
+static REAL draw_deepseek_rows(GpGraphics *g, const ThemePalette *pal, bool show_pace,
+                               GpFont *font_sm, GpFont *font_sm_bold, const ProviderQuota *pq,
+                               REAL left_x, REAL content_w, REAL y, REAL s) {
+    const DeepSeekBudgetView *budget = &pq->deepseek_budget;
+    const REAL row_h = 21.0f * s, label_w = 64.0f * s, amount_w = 103.0f * s, gap = 7.0f * s;
+    REAL bar_x = left_x + label_w + gap;
+    REAL bar_w = fmaxf(30.0f * s, content_w - label_w - amount_w - gap * 2.0f);
+    REAL amount_x = bar_x + bar_w + gap;
+    UsageTone tone = deepseek_budget_tone(budget);
+    ARGB fill = tone_color(pal, tone);
+    ARGB amount_color = tone == TONE_NEUTRAL ? pal->text_primary : fill;
+    double marker = show_pace && budget->has_budget ? budget->marker_pct : -1.0;
+
+    draw_text_aligned(g, L"余额", font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
+    draw_progress_bar(g, pal, fill, budget->balance_pct, marker, bar_x, bar_w, y, row_h, s);
+    draw_text_aligned(g, pq->balance_primary, font_sm_bold, amount_x, y, amount_w, row_h, amount_color, StringAlignmentFar);
+    y += 22.0f * s;
+
+    if (!show_deepseek_budget_row(budget)) return y;
+
+    const wchar_t *label = budget->mode == DEEPSEEK_BUDGET_DAILY ? L"日预算" : L"周预算";
+    draw_text_aligned(g, label, font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
+    if (budget->has_budget) {
+        int64_t limit = budget->spent_cents + budget->remaining_cents;
+        double remaining_pct = limit > 0 ? 100.0 * (double)budget->remaining_cents / (double)limit : 0.0;
+        const wchar_t *symbol = deepseek_currency_symbol(pq->deepseek_wallet.displayed_currency);
+        wchar_t amount[64];
+        _snwprintf(amount, ARRAYSIZE(amount), L"%ls%ls%ls%.2f / %.2f",
+                   budget->estimated || budget->partial ? L"≈" : L"",
+                   budget->over_budget ? L"−" : L"", symbol,
+                   fabs(budget->remaining_cents / 100.0), limit / 100.0);
+        draw_progress_bar(g, pal, fill, remaining_pct, -1.0, bar_x, bar_w, y, row_h, s);
+        draw_text_aligned(g, amount, font_sm_bold, amount_x, y, amount_w, row_h, amount_color, StringAlignmentFar);
+    } else {
+        draw_progress_bar(g, pal, fill, 0.0, -1.0, bar_x, bar_w, y, row_h, s);
+        draw_text_aligned(g, L"未设置", font_sm, amount_x, y, amount_w, row_h, pal->text_muted, StringAlignmentFar);
+    }
+    return y + 22.0f * s;
 }
 
 static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const AppConfig *cfg,
@@ -883,17 +924,7 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
         draw_text_aligned(g, msg, font_xs, sub_x, y, sub_w, 20.0f * s, pal->text_muted, StringAlignmentNear);
         y += 22.0f * s;
     } else if (pq->is_balance_mode) {
-        UsageTone tone = pq->secondary.valid ? quota_usage_tone(pq->secondary.remaining_percent) : TONE_NEUTRAL;
-        ARGB bal_col = tone_color(pal, tone);
-        draw_text_aligned(g, L"账户余额", font_sm, sub_x, y, 64.0f * s, 22.0f * s, pal->text_muted, StringAlignmentNear);
-        draw_text_aligned(g, pq->balance_primary, font_prov, sub_x + 68.0f * s, y, sub_w - 68.0f * s, 22.0f * s,
-                          bal_col, StringAlignmentFar);
-        y += 24.0f * s;
-        if (pq->balance_detail[0]) {
-            draw_text_aligned(g, pq->balance_detail, font_xs, sub_x, y, sub_w, 17.0f * s,
-                              pal->text_muted, StringAlignmentNear);
-            y += 18.0f * s;
-        }
+        y = draw_deepseek_rows(g, pal, cfg->show_pace_dots, font_sm, font_sm_bold, pq, sub_x, sub_w, y, s);
     } else if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
         for (int gi = 0; gi < pq->group_count; gi++) {
             const QuotaGroup *gr = &pq->groups[gi];
@@ -1103,7 +1134,17 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
     y += 6.0f * s;
 
     /* White dot legend */
-    {
+    bool wallet_only = count == 1 && list[0] == PROV_DEEPSEEK;
+    bool wallet_marker = false;
+    if (cfg->show_pace_dots && snap->providers[PROV_DEEPSEEK].deepseek_budget.has_budget) {
+        for (int i = 0; i < count; i++) {
+            if (list[i] == PROV_DEEPSEEK) wallet_marker = true;
+        }
+    }
+    if (wallet_only && !wallet_marker) {
+        draw_text_aligned(g, L"余额条以历史最高余额为满格", font_xs, ix, y, iw, 19.0f * s,
+                          pal.text_muted, StringAlignmentNear);
+    } else {
         REAL dcx = ix + 4.5f * s;
         REAL dcy = y + 9.5f * s;
         REAL dr  = 2.6f * s;
@@ -1117,7 +1158,10 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
             GdipFillEllipse(g, (GpBrush *)dot, dcx - dr, dcy - dr, dr * 2.0f, dr * 2.0f);
             GdipDeleteBrush((GpBrush *)dot);
         }
-        draw_text_aligned(g, L"白点 = 匀速建议剩余线（上弧短周期 / 下弧长周期）",
+        const wchar_t *legend = L"白点 = 匀速建议剩余线（上弧短周期 / 下弧长周期）";
+        if (wallet_only) legend = L"白点 = 建议剩余余额";
+        else if (wallet_marker) legend = L"白点 = 匀速建议剩余（DeepSeek 按日／周预算）";
+        draw_text_aligned(g, legend,
                           font_xs, ix + 13.0f * s, y, iw - 13.0f * s, 19.0f * s,
                           pal.text_muted, StringAlignmentNear);
     }

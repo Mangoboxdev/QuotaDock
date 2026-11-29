@@ -13,10 +13,11 @@
 #include <stdint.h>
 #include <time.h>
 #include <wchar.h>
+#include "deepseek_budget.h"
 
 #define APP_NAME_W        L"QuotaDock"
 #define APP_TITLE_W       L"QuotaDock - 订阅配额浮窗"
-#define APP_VERSION_W     L"1.1.2"
+#define APP_VERSION_W     L"1.1.3"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160
@@ -89,6 +90,8 @@ typedef struct {
     wchar_t       balance_dial[32];    /* Primary currency as whole units, e.g. "28" */
     wchar_t       balance_primary[64]; /* e.g. "¥12.50" or "$5.00" */
     wchar_t       balance_detail[96];  /* e.g. "充值 ¥10.00 · 赠送 ¥2.50" */
+    DeepSeekWalletSample deepseek_wallet;
+    DeepSeekBudgetView   deepseek_budget;
 
     time_t        last_updated;
     int           http_status;
@@ -120,6 +123,7 @@ typedef struct {
     int  refresh_secs;        /* Auto refresh interval in seconds (default 120) */
     bool visible[PROV_COUNT]; /* Per-provider visibility toggle */
     int  ring_scale_pct;      /* 100 = default (38px ring), 85 / 100 / 120 */
+    DeepSeekBudgetSettings deepseek_budget;
 } AppConfig;
 
 typedef struct {

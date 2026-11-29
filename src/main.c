@@ -62,7 +62,13 @@ enum {
     CMD_INTERVAL_300,
     CMD_TOGGLE_AUTOSTART,
     CMD_OPEN_CONFIG_DIR,
-    CMD_EXIT
+    CMD_EXIT,
+    CMD_BUDGET_OFF,
+    CMD_BUDGET_DAILY,
+    CMD_BUDGET_WEEKLY,
+    CMD_BUDGET_LIMIT_FIRST,
+    CMD_BUDGET_LIMIT_LAST = CMD_BUDGET_LIMIT_FIRST +
+        DEEPSEEK_CURRENCY_COUNT * DEEPSEEK_BUDGET_PERIOD_COUNT - 1
 };
 
 typedef struct {
@@ -74,6 +80,8 @@ typedef struct {
 
     AppConfig     cfg;
     QuotaSnapshot snap;
+    DeepSeekBudgetLedger deepseek_ledger;
+    bool          deepseek_ledger_dirty;
     DockLayout    dock_layout;
     CardLayout    card_layout;
 
@@ -392,12 +400,26 @@ static void snap_dock_to_edges(int *x, int *y, int w, int h, bool on_release) {
     }
 }
 
+static void update_budget_view(QuotaSnapshot *snap, const DeepSeekBudgetLedger *ledger,
+                               const AppConfig *cfg) {
+    ProviderQuota *wallet = &snap->providers[PROV_DEEPSEEK];
+    if (wallet->state == STATE_OK && wallet->is_balance_mode) {
+        wallet->deepseek_budget = deepseek_budget_view(ledger, &wallet->deepseek_wallet,
+                                                       &cfg->deepseek_budget, time(NULL));
+    }
+}
+
+static void snapshot_for_paint(QuotaSnapshot *copy) {
+    EnterCriticalSection(&g_app.cs);
+    *copy = g_app.snap;
+    LeaveCriticalSection(&g_app.cs);
+    update_budget_view(copy, &g_app.deepseek_ledger, &g_app.cfg);
+}
+
 static void repaint_dock_at(const POINT *dst_pos) {
     if (!g_app.hwnd_dock) return;
     QuotaSnapshot copy;
-    EnterCriticalSection(&g_app.cs);
-    copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
+    snapshot_for_paint(&copy);
     if (g_app.dock_collapsed) {
         render_collapsed_dock_to_window(g_app.hwnd_dock, &g_app.cfg, &copy, &g_app.dock_layout,
                                         g_app.collapsed_edge, g_app.dpi,
@@ -606,9 +628,7 @@ static void start_edge_expand(void) {
 static void repaint_card(void) {
     if (!g_app.hwnd_card || !g_app.card_visible) return;
     QuotaSnapshot copy;
-    EnterCriticalSection(&g_app.cs);
-    copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
+    snapshot_for_paint(&copy);
 
     /* Position card smartly next to the dock without going off-screen */
     RECT drc;
@@ -810,12 +830,13 @@ static void reset_refresh_timer(void) {
 
 typedef struct {
     HWND   hwnd_edit;
-    double min_secs;
-    double max_secs;
+    double min_value;
+    double max_value;
+    const wchar_t *validation_error;
     bool   allow_zero;
     bool   done;
     bool   accepted;
-    double result_secs;
+    double result;
 } InputDlgState;
 
 static LRESULT CALLBACK input_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -833,24 +854,17 @@ static LRESULT CALLBACK input_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                 while (end && (*end == L' ' || *end == L'\t')) end++;
                 bool valid = (end != NULL && end != p && *end == L'\0' && isfinite(val));
                 if (valid && st->allow_zero && fabs(val) < 1e-9) {
-                    st->result_secs = 0.0;
+                    st->result = 0.0;
                     st->accepted = true;
                     st->done = true;
-                } else if (valid && val >= st->min_secs - 1e-9 && val <= st->max_secs + 1e-9) {
-                    if (val < st->min_secs) val = st->min_secs;
-                    if (val > st->max_secs) val = st->max_secs;
-                    st->result_secs = val;
+                } else if (valid && val >= st->min_value - 1e-9 && val <= st->max_value + 1e-9) {
+                    if (val < st->min_value) val = st->min_value;
+                    if (val > st->max_value) val = st->max_value;
+                    st->result = val;
                     st->accepted = true;
                     st->done = true;
                 } else {
-                    wchar_t err[160];
-                    if (st->allow_zero) {
-                        _snwprintf(err, 160, L"请输入 0（关闭）或 %.1f ~ %.0f 之间的秒数。", st->min_secs, st->max_secs);
-                    } else {
-                        _snwprintf(err, 160, L"请输入 %.1f ~ %.0f 之间的秒数。", st->min_secs, st->max_secs);
-                    }
-                    err[159] = L'\0';
-                    MessageBoxW(hwnd, err, APP_NAME_W, MB_ICONWARNING | MB_OK);
+                    MessageBoxW(hwnd, st->validation_error, APP_NAME_W, MB_ICONWARNING | MB_OK);
                     SetFocus(st->hwnd_edit);
                     SendMessageW(st->hwnd_edit, EM_SETSEL, 0, -1);
                 }
@@ -885,9 +899,10 @@ static void format_secs_short(int ms, wchar_t *out, size_t cap) {
     out[cap - 1] = L'\0';
 }
 
-static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prompt,
-                                       double cur_secs, double min_secs, double max_secs,
-                                       bool allow_zero, double *out_secs) {
+static bool show_numeric_dialog(const wchar_t *title, const wchar_t *prompt,
+                                double current, double min_value, double max_value,
+                                bool allow_zero, const wchar_t *validation_error,
+                                double *out) {
     static bool cls_registered = false;
     if (!cls_registered) {
         WNDCLASSEXW wc = {
@@ -944,13 +959,12 @@ static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prom
                                 dlg, NULL, g_app.hinst, NULL);
 
     wchar_t init_txt[32];
-    int cur_ms = (int)lround(cur_secs * 1000.0);
-    if (cur_ms % 1000 == 0) {
-        _snwprintf(init_txt, 32, L"%d", cur_ms / 1000);
-    } else if (cur_ms % 100 == 0) {
-        _snwprintf(init_txt, 32, L"%.1f", cur_secs);
+    if (current == floor(current)) {
+        _snwprintf(init_txt, 32, L"%.0f", current);
+    } else if (fabs(current * 10.0 - round(current * 10.0)) < 1e-7) {
+        _snwprintf(init_txt, 32, L"%.1f", current);
     } else {
-        _snwprintf(init_txt, 32, L"%.2f", cur_secs);
+        _snwprintf(init_txt, 32, L"%.2f", current);
     }
     init_txt[31] = L'\0';
 
@@ -965,6 +979,7 @@ static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prom
         if (font) DeleteObject(font);
         return false;
     }
+    SendMessageW(hEdit, EM_SETLIMITTEXT, 63, 0);
 
     int btn_w = (int)lroundf(76.0f * s);
     int btn_h = (int)lroundf(28.0f * s);
@@ -985,12 +1000,13 @@ static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prom
 
     InputDlgState st = {
         .hwnd_edit = hEdit,
-        .min_secs = min_secs,
-        .max_secs = max_secs,
+        .min_value = min_value,
+        .max_value = max_value,
+        .validation_error = validation_error,
         .allow_zero = allow_zero,
         .done = false,
         .accepted = false,
-        .result_secs = cur_secs
+        .result = current
     };
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
 
@@ -1022,8 +1038,68 @@ static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prom
 
     DestroyWindow(dlg);
     if (font) DeleteObject(font);
-    if (st.accepted && out_secs) *out_secs = st.result_secs;
+    if (st.accepted && out) *out = st.result;
     return st.accepted;
+}
+
+static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prompt,
+                                       double cur_secs, double min_secs, double max_secs,
+                                       bool allow_zero, double *out_secs) {
+    wchar_t error[160];
+    _snwprintf(error, ARRAYSIZE(error), allow_zero
+               ? L"请输入 0（关闭）或 %.1f ~ %.0f 之间的秒数。"
+               : L"请输入 %.1f ~ %.0f 之间的秒数。", min_secs, max_secs);
+    error[ARRAYSIZE(error) - 1] = L'\0';
+    return show_numeric_dialog(title, prompt, cur_secs, min_secs, max_secs,
+                               allow_zero, error, out_secs);
+}
+
+static const wchar_t *const budget_period_names[DEEPSEEK_BUDGET_PERIOD_COUNT] = {L"日预算", L"周预算"};
+static const wchar_t *const budget_currency_names[DEEPSEEK_CURRENCY_COUNT] = {L"人民币", L"美元"};
+
+static bool edit_deepseek_budget(UINT cmd) {
+    unsigned index = cmd - CMD_BUDGET_LIMIT_FIRST;
+    unsigned currency = index / DEEPSEEK_BUDGET_PERIOD_COUNT;
+    unsigned period = index % DEEPSEEK_BUDGET_PERIOD_COUNT;
+    int *limit = &g_app.cfg.deepseek_budget.limits[currency][period];
+    wchar_t title[64], prompt[128];
+    _snwprintf(title, ARRAYSIZE(title), L"DeepSeek %ls%ls", budget_currency_names[currency],
+               budget_period_names[period]);
+    _snwprintf(prompt, ARRAYSIZE(prompt), L"输入预算金额（%ls，精确到分）。", budget_currency_names[currency]);
+    double value = *limit < 0 ? 0.0 : *limit / 100.0;
+    if (!show_numeric_dialog(title, prompt, value, 0.0, DEEPSEEK_BUDGET_LIMIT_MAX / 100.0,
+                             false, L"请输入 0 到 1000000 之间的金额。", &value)) return false;
+    *limit = (int)lround(value * 100.0);
+    return true;
+}
+
+static void append_deepseek_budget_menu(HMENU menu) {
+    HMENU budget = CreatePopupMenu();
+    const DeepSeekBudgetSettings *settings = &g_app.cfg.deepseek_budget;
+    AppendMenuW(budget, MF_STRING | (settings->mode == DEEPSEEK_BUDGET_OFF ? MF_CHECKED : 0),
+                CMD_BUDGET_OFF, L"关闭预算提示");
+    AppendMenuW(budget, MF_STRING | (settings->mode == DEEPSEEK_BUDGET_DAILY ? MF_CHECKED : 0),
+                CMD_BUDGET_DAILY, L"显示日预算");
+    AppendMenuW(budget, MF_STRING | (settings->mode == DEEPSEEK_BUDGET_WEEKLY ? MF_CHECKED : 0),
+                CMD_BUDGET_WEEKLY, L"显示周预算");
+    AppendMenuW(budget, MF_SEPARATOR, 0, NULL);
+    for (int c = 0; c < DEEPSEEK_CURRENCY_COUNT; c++) {
+        HMENU currency = CreatePopupMenu();
+        for (int p = 0; p < DEEPSEEK_BUDGET_PERIOD_COUNT; p++) {
+            int limit = settings->limits[c][p];
+            wchar_t label[64];
+            if (limit < 0) {
+                _snwprintf(label, ARRAYSIZE(label), L"%ls（未设置）...", budget_period_names[p]);
+            } else {
+                _snwprintf(label, ARRAYSIZE(label), L"%ls（%ls%.2f）...", budget_period_names[p],
+                           deepseek_currency_symbol((DeepSeekCurrency)c), limit / 100.0);
+            }
+            UINT_PTR id = (UINT_PTR)(CMD_BUDGET_LIMIT_FIRST + c * DEEPSEEK_BUDGET_PERIOD_COUNT + p);
+            AppendMenuW(currency, MF_STRING, id, label);
+        }
+        AppendMenuW(budget, MF_POPUP, (UINT_PTR)currency, budget_currency_names[c]);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)budget, L"DeepSeek 预算");
 }
 
 /* ============================================================================
@@ -1083,6 +1159,7 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
                     (UINT_PTR)(CMD_VIS_BASE + i), lbl);
     }
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_prov, L"显示订阅项");
+    append_deepseek_budget_menu(menu);
 
     /* Refresh interval submenu */
     HMENU m_int = CreatePopupMenu();
@@ -1279,6 +1356,13 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             g_app.cfg.hide_unauth = !g_app.cfg.hide_unauth;
             need_save = need_relayout = true;
             break;
+        case CMD_BUDGET_OFF:
+        case CMD_BUDGET_DAILY:
+        case CMD_BUDGET_WEEKLY:
+            g_app.cfg.deepseek_budget.mode = (DeepSeekBudgetMode)(cmd - CMD_BUDGET_OFF);
+            need_save = true;
+            repaint_dock();
+            break;
         case CMD_INTERVAL_60:
             g_app.cfg.refresh_secs = 60;  reset_refresh_timer(); need_save = true; break;
         case CMD_INTERVAL_120:
@@ -1302,7 +1386,10 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             DestroyWindow(g_app.hwnd_dock);
             break;
         default:
-            if (cmd >= CMD_VIS_BASE && cmd < CMD_VIS_BASE + PROV_COUNT) {
+            if (cmd >= CMD_BUDGET_LIMIT_FIRST && cmd <= CMD_BUDGET_LIMIT_LAST) {
+                need_save = edit_deepseek_budget(cmd);
+                if (need_save) repaint_dock();
+            } else if (cmd >= CMD_VIS_BASE && cmd < CMD_VIS_BASE + PROV_COUNT) {
                 int idx = (int)(cmd - CMD_VIS_BASE);
                 int cnt = 0;
                 for (int i = 0; i < PROV_COUNT; i++) {
@@ -1487,6 +1574,14 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             EnterCriticalSection(&g_app.cs);
             snap_now = g_app.snap;
             LeaveCriticalSection(&g_app.cs);
+            const ProviderQuota *wallet = &snap_now.providers[PROV_DEEPSEEK];
+            if (wallet->state == STATE_OK && wallet->is_balance_mode &&
+                deepseek_budget_record(&g_app.deepseek_ledger, &wallet->deepseek_wallet, wallet->last_updated)) {
+                g_app.deepseek_ledger_dirty = true;
+            }
+            if (g_app.deepseek_ledger_dirty) {
+                g_app.deepseek_ledger_dirty = !config_save_deepseek_ledger(&g_app.deepseek_ledger);
+            }
             ProviderId next_order[PROV_COUNT];
             int next_cnt = quota_collect_shown_providers(&g_app.cfg, &snap_now, next_order);
             bool order_changed = (next_cnt != g_app.dock_layout.visible_count);
@@ -1842,6 +1937,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_DESTROY:
             InterlockedExchange(&g_app.exiting, 1);
+            if (g_app.deepseek_ledger_dirty) config_save_deepseek_ledger(&g_app.deepseek_ledger);
             KillTimer(hwnd, TIMER_AUTO_REFRESH);
             KillTimer(hwnd, TIMER_CLOCK_REDRAW);
             KillTimer(hwnd, TIMER_HOVER_SHOW);
@@ -1909,6 +2005,12 @@ static int run_cli_mode(int argc, LPWSTR *argv) {
     QuotaSnapshot snap;
     providers_init_defaults(&snap);
     providers_fetch_all(&snap, true);
+    DeepSeekBudgetLedger ledger = {0};
+    const ProviderQuota *wallet = &snap.providers[PROV_DEEPSEEK];
+    if (wallet->state == STATE_OK && wallet->is_balance_mode) {
+        deepseek_budget_record(&ledger, &wallet->deepseek_wallet, wallet->last_updated);
+        update_budget_view(&snap, &ledger, &cfg);
+    }
 
     double now_s = now_unix_secs();
     const char *names[PROV_COUNT] = {
@@ -1932,6 +2034,9 @@ static int run_cli_mode(int argc, LPWSTR *argv) {
             char *bd = wide_to_utf8(pq->balance_detail);
             fprintf(out, "    balance   : %s (%s)\n", bp ? bp : "", bd ? bd : "");
             free(bp); free(bd);
+            const DeepSeekBudgetView *budget = &pq->deepseek_budget;
+            fprintf(out, "    budget    : active=%d estimated=%d partial=%d marker=%.1f%%\n",
+                    budget->has_budget, budget->estimated, budget->partial, budget->marker_pct);
         } else {
             print_window_cli(out, "primary", &pq->primary, now_s);
             print_window_cli(out, "secondary", &pq->secondary, now_s);
@@ -2009,6 +2114,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
     InitializeCriticalSection(&g_app.cs);
 
     config_load(&g_app.cfg);
+    config_load_deepseek_ledger(&g_app.deepseek_ledger);
     if (!isolated) config_sync_autostart_path();
     providers_init_defaults(&g_app.snap);
 

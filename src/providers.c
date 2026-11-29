@@ -2,6 +2,7 @@
 #include "http_win.h"
 #include "json_min.h"
 #include "util.h"
+#include <wincrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1650,31 +1651,82 @@ static void extract_dsh_credentials(const wchar_t *path, char **out_token, char 
     free(raw);
 }
 
-static void sum_dsh_wallet_array(const JsonVal *arr, double *cny, double *usd, bool *has_cny, bool *has_usd) {
-    size_t n = json_len(arr);
-    for (size_t i = 0; i < n; i++) {
+typedef struct {
+    double paid;
+    double bonus;
+    double total;
+    bool present;
+} DeepSeekWalletValue;
+
+static int deepseek_currency_index(const char *name) {
+    if (name && _stricmp(name, "CNY") == 0) return DEEPSEEK_CNY;
+    if (name && _stricmp(name, "USD") == 0) return DEEPSEEK_USD;
+    return -1;
+}
+
+static int64_t deepseek_credential_id(const char *credential) {
+    BYTE hash[32];
+    DWORD hash_len = sizeof(hash);
+    size_t len = strlen(credential);
+    if (len > MAXDWORD ||
+        !CryptHashCertificate2(L"SHA256", 0, NULL, (const BYTE *)credential,
+                               (DWORD)len, hash, &hash_len) || hash_len != sizeof(hash)) return 0;
+    uint64_t id;
+    memcpy(&id, hash, sizeof(id));
+    id &= (uint64_t)INT64_MAX;
+    return id != 0 ? (int64_t)id : 1;
+}
+
+static void sum_dsh_wallet_array(const JsonVal *arr, bool bonus, DeepSeekWalletValue wallets[]) {
+    for (size_t i = 0; i < json_len(arr); i++) {
         const JsonVal *w = json_at(arr, i);
-        const char *cur = json_as_str(json_get(w, "currency"));
+        int c = deepseek_currency_index(json_as_str(json_get(w, "currency")));
         double val = 0.0;
-        if (!cur || !json_as_num_flex(json_get(w, "balance"), &val)) continue;
-        if (_stricmp(cur, "CNY") == 0) { *cny += val; *has_cny = true; }
-        else if (_stricmp(cur, "USD") == 0) { *usd += val; *has_usd = true; }
+        if (c < 0 || !json_as_num_flex(json_get(w, "balance"), &val)) continue;
+        if (bonus) wallets[c].bonus += val;
+        else wallets[c].paid += val;
+        wallets[c].total += val;
+        wallets[c].present = true;
+    }
+}
+
+static void parse_dsh_costs(const JsonVal *arr, DeepSeekWalletSample *sample) {
+    double costs[DEEPSEEK_CURRENCY_COUNT] = {0};
+    bool found[DEEPSEEK_CURRENCY_COUNT] = {0};
+    for (size_t i = 0; i < json_len(arr); i++) {
+        const JsonVal *row = json_at(arr, i);
+        int c = deepseek_currency_index(json_as_str(json_get(row, "currency")));
+        double val;
+        if (c < 0 || !json_as_num_flex(json_get(row, "amount"), &val) || val < 0.0) continue;
+        costs[c] += val;
+        found[c] = true;
+    }
+    for (int c = 0; c < DEEPSEEK_CURRENCY_COUNT; c++) {
+        if (found[c]) deepseek_money_to_cents(costs[c], &sample->amounts[c].cost_cents);
     }
 }
 
 static void apply_deepseek_balance(ProviderQuota *out,
-                                   double cny_norm, double cny_bonus, bool has_cny,
-                                   double usd_norm, double usd_bonus, bool has_usd,
+                                   DeepSeekWalletSample *sample, const DeepSeekWalletValue wallets[],
                                    const wchar_t *plan_lbl, const wchar_t *src_hint) {
-    double cny_tot = cny_norm + cny_bonus;
-    double usd_tot = usd_norm + usd_bonus;
-    bool use_cny = (has_cny && (cny_tot > 0.0001 || !has_usd || usd_tot <= 0.0001));
-    if (!has_cny && !has_usd) use_cny = true;
+    for (int i = 0; i < DEEPSEEK_CURRENCY_COUNT; i++) {
+        sample->amounts[i].available = wallets[i].present &&
+            deepseek_money_to_cents(wallets[i].total, &sample->amounts[i].balance_cents);
+    }
+    bool has_cny = sample->amounts[DEEPSEEK_CNY].available;
+    bool has_usd = sample->amounts[DEEPSEEK_USD].available;
+    double cny_tot = wallets[DEEPSEEK_CNY].total;
+    double usd_tot = wallets[DEEPSEEK_USD].total;
+    DeepSeekCurrency currency = !has_usd || (has_cny && (cny_tot > 0.0001 || usd_tot <= 0.0001))
+        ? DEEPSEEK_CNY : DEEPSEEK_USD;
+    sample->displayed_currency = currency;
+    out->deepseek_wallet = *sample;
 
-    double primary_tot = use_cny ? cny_tot : usd_tot;
-    double primary_norm = use_cny ? cny_norm : usd_norm;
-    double primary_bonus = use_cny ? cny_bonus : usd_bonus;
-    const wchar_t *sym = use_cny ? L"\u00A5" : L"$";
+    const DeepSeekWalletValue *wallet = &wallets[currency];
+    double primary_tot = sample->amounts[currency].available ? wallet->total : 0.0;
+    double primary_norm = wallet->paid;
+    double primary_bonus = wallet->bonus;
+    const wchar_t *sym = deepseek_currency_symbol(currency);
 
     out->is_balance_mode = true;
     out->primary.valid = false;
@@ -1699,12 +1751,7 @@ static void apply_deepseek_balance(ProviderQuota *out,
     }
     out->balance_detail[95] = L'\0';
 
-    /* Wallet dial fill and color come from the primary currency balance. */
-    double ref_full = use_cny ? 20.0 : 5.0;
-    double health_pct = (primary_tot <= 0.0) ? 0.0 : (primary_tot / ref_full) * 100.0;
-    if (health_pct > 100.0) health_pct = 100.0;
-    if (primary_tot > 0.0 && health_pct < 5.0) health_pct = 5.0;
-    set_window(&out->secondary, 100.0 - health_pct, 0, 0.0, L"账户余额");
+    out->secondary.valid = false;
 
     wcsncpy(out->plan_label, plan_lbl, 63);
     out->plan_label[63] = L'\0';
@@ -1791,16 +1838,21 @@ void providers_fetch_deepseek(ProviderQuota *out, bool force) {
                             const JsonVal *nw = json_get(biz, "normal_wallets");
                             const JsonVal *bw = json_get(biz, "bonus_wallets");
                             if ((nw && nw->type == JSON_ARRAY) || (bw && bw->type == JSON_ARRAY)) {
-                                double cny_n = 0, cny_b = 0, usd_n = 0, usd_b = 0;
-                                bool has_cny = false, has_usd = false;
-                                sum_dsh_wallet_array(nw, &cny_n, &usd_n, &has_cny, &has_usd);
-                                sum_dsh_wallet_array(bw, &cny_b, &usd_b, &has_cny, &has_usd);
+                                DeepSeekWalletSample sample = {
+                                    .source = DEEPSEEK_HARNESS,
+                                    .credential_id = deepseek_credential_id(dsh_token),
+                                    .amounts = {{.cost_cents = -1}, {.cost_cents = -1}}
+                                };
+                                DeepSeekWalletValue wallets[DEEPSEEK_CURRENCY_COUNT] = {0};
+                                sum_dsh_wallet_array(nw, false, wallets);
+                                sum_dsh_wallet_array(bw, true, wallets);
+                                parse_dsh_costs(json_get(biz, "total_costs"), &sample);
                                 json_free(doc);
                                 free(wtok);
                                 free(dsh_token);
                                 free(dsh_issuer);
                                 free(env_key);
-                                apply_deepseek_balance(out, cny_n, cny_b, has_cny, usd_n, usd_b, has_usd,
+                                apply_deepseek_balance(out, &sample, wallets,
                                                        L"Harness 余额", L"DeepSeek Harness");
                                 return;
                             }
@@ -1822,6 +1874,7 @@ void providers_fetch_deepseek(ProviderQuota *out, bool force) {
 
     /* Path B: Official DeepSeek API Key balance */
     if (env_key) {
+        int64_t credential_id = deepseek_credential_id(env_key);
         wchar_t *wkey = utf8_to_wide(env_key);
         free(env_key);
         if (wkey) {
@@ -1857,25 +1910,32 @@ void providers_fetch_deepseek(ProviderQuota *out, bool force) {
                         if (doc) {
                             const JsonVal *infos = json_get(doc, "balance_infos");
                             if (infos && infos->type == JSON_ARRAY) {
-                                double cny_n = 0, cny_b = 0, usd_n = 0, usd_b = 0;
-                                bool has_cny = false, has_usd = false;
+                                DeepSeekWalletSample sample = {
+                                    .source = DEEPSEEK_API,
+                                    .credential_id = credential_id,
+                                    .amounts = {{.cost_cents = -1}, {.cost_cents = -1}}
+                                };
+                                DeepSeekWalletValue wallets[DEEPSEEK_CURRENCY_COUNT] = {0};
                                 size_t ni = json_len(infos);
                                 for (size_t i = 0; i < ni; i++) {
                                     const JsonVal *it = json_at(infos, i);
-                                    const char *cur = json_as_str(json_get(it, "currency"));
+                                    int c = deepseek_currency_index(json_as_str(json_get(it, "currency")));
+                                    if (c < 0) continue;
                                     double tot = 0, grant = 0, top = 0;
                                     bool has_t = json_as_num_flex(json_get(it, "total_balance"), &tot);
                                     bool has_g = json_as_num_flex(json_get(it, "granted_balance"), &grant);
                                     bool has_p = json_as_num_flex(json_get(it, "topped_up_balance"), &top);
-                                    if (!cur || (!has_t && !has_g && !has_p)) continue;
+                                    if (!has_t && !has_g && !has_p) continue;
                                     if (!has_p && has_t) top = tot - grant;
                                     if (top < 0.0) top = 0.0;
-                                    if (_stricmp(cur, "CNY") == 0) { cny_n += top; cny_b += grant; has_cny = true; }
-                                    else if (_stricmp(cur, "USD") == 0) { usd_n += top; usd_b += grant; has_usd = true; }
+                                    wallets[c].paid += top;
+                                    wallets[c].bonus += grant;
+                                    wallets[c].total += has_t ? tot : top + grant;
+                                    wallets[c].present = true;
                                 }
                                 json_free(doc);
                                 free(wkey);
-                                apply_deepseek_balance(out, cny_n, cny_b, has_cny, usd_n, usd_b, has_usd,
+                                apply_deepseek_balance(out, &sample, wallets,
                                                        L"API 余额", L"api.deepseek.com");
                                 return;
                             }

@@ -4,12 +4,12 @@ CFLAGS  = -std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -DUNICODE -D_UNICODE 
 LDFLAGS = -mwindows -municode -static-libgcc -s
 LIBS    = -luser32 -lgdi32 -lgdiplus -lwinhttp -ladvapi32 -lshell32 -lcrypt32 -lole32 -lm
 
-SRCS = src/main.c src/render.c src/svg_path.c src/providers.c src/http_win.c src/config.c src/util.c src/json_min.c
+SRCS = src/main.c src/render.c src/svg_path.c src/providers.c src/http_win.c src/config.c src/util.c src/json_min.c src/deepseek_budget.c
 HDRS = $(wildcard src/*.h)
 OBJS = $(SRCS:src/%.c=build/%.o) build/app_res.o
 TARGET = build/QuotaDock.exe
 TEST_TARGET = build/tests/test_core.exe
-TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o
+TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o build/deepseek_budget.o
 
 ifeq ($(strip $(shell echo $$0)),$$0)
   MKDIR_BUILD = @if not exist build mkdir build

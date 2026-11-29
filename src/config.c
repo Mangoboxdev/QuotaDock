@@ -6,6 +6,12 @@
 
 #define RUN_REG_KEY  L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VAL_NAME L"QuotaDock"
+#define BUDGET_SECTION L"DeepSeekBudget"
+
+static const wchar_t *const budget_limit_keys[DEEPSEEK_CURRENCY_COUNT][DEEPSEEK_BUDGET_PERIOD_COUNT] = {
+    {L"DailyCnyCents", L"WeeklyCnyCents"},
+    {L"DailyUsdCents", L"WeeklyUsdCents"}
+};
 
 static wchar_t g_cached_ini_path[MAX_PATH * 2] = {0};
 static bool    g_cached_ini_ready = false;
@@ -30,6 +36,10 @@ void config_init_defaults(AppConfig *cfg) {
         cfg->visible[i] = (i != PROV_MINIMAX); /* MiniMax defaults hidden until toggled on */
     }
     cfg->ring_scale_pct = 100;
+    cfg->deepseek_budget = (DeepSeekBudgetSettings){
+        .mode = DEEPSEEK_BUDGET_DAILY,
+        .limits = {{250, 5050}, {DEEPSEEK_BUDGET_UNSET, DEEPSEEK_BUDGET_UNSET}}
+    };
 }
 
 static bool dir_is_writable(const wchar_t *dir) {
@@ -117,6 +127,20 @@ void config_load(AppConfig *cfg) {
     cfg->ring_scale_pct = (int)GetPrivateProfileIntW(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
     cfg->refresh_secs   = (int)GetPrivateProfileIntW(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
 
+    int mode = read_signed_int_ini(BUDGET_SECTION, L"Mode", cfg->deepseek_budget.mode, ini);
+    if (mode >= DEEPSEEK_BUDGET_OFF && mode <= DEEPSEEK_BUDGET_WEEKLY) {
+        cfg->deepseek_budget.mode = (DeepSeekBudgetMode)mode;
+    }
+    for (int c = 0; c < DEEPSEEK_CURRENCY_COUNT; c++) {
+        for (int p = 0; p < DEEPSEEK_BUDGET_PERIOD_COUNT; p++) {
+            int cents = read_signed_int_ini(BUDGET_SECTION, budget_limit_keys[c][p],
+                                            cfg->deepseek_budget.limits[c][p], ini);
+            if (cents >= DEEPSEEK_BUDGET_UNSET && cents <= DEEPSEEK_BUDGET_LIMIT_MAX) {
+                cfg->deepseek_budget.limits[c][p] = cents;
+            }
+        }
+    }
+
     int vis_count = 0;
     for (int i = 0; i < PROV_COUNT; i++) {
         int def_v = cfg->visible[i] ? 1 : 0;
@@ -173,6 +197,26 @@ void config_save(const AppConfig *cfg) {
     for (int i = 0; i < PROV_COUNT; i++) {
         write_int_ini(L"Providers", provider_ini_key((ProviderId)i), cfg->visible[i] ? 1 : 0, ini);
     }
+    write_int_ini(BUDGET_SECTION, L"Mode", cfg->deepseek_budget.mode, ini);
+    for (int c = 0; c < DEEPSEEK_CURRENCY_COUNT; c++) {
+        for (int p = 0; p < DEEPSEEK_BUDGET_PERIOD_COUNT; p++) {
+            write_int_ini(BUDGET_SECTION, budget_limit_keys[c][p], cfg->deepseek_budget.limits[c][p], ini);
+        }
+    }
+}
+
+void config_load_deepseek_ledger(DeepSeekBudgetLedger *ledger) {
+    wchar_t ini[MAX_PATH * 2];
+    config_get_ini_path(ini, ARRAYSIZE(ini));
+    if (!GetPrivateProfileStructW(BUDGET_SECTION, L"LedgerV1", ledger, sizeof(*ledger), ini)) {
+        memset(ledger, 0, sizeof(*ledger));
+    }
+}
+
+bool config_save_deepseek_ledger(DeepSeekBudgetLedger *ledger) {
+    wchar_t ini[MAX_PATH * 2];
+    config_get_ini_path(ini, ARRAYSIZE(ini));
+    return WritePrivateProfileStructW(BUDGET_SECTION, L"LedgerV1", ledger, sizeof(*ledger), ini) != 0;
 }
 
 bool config_is_autostart_enabled(void) {

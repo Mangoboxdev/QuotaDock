@@ -17,6 +17,182 @@
     } \
 } while (0)
 
+static time_t january_local(int day, int hour, int minute) {
+    struct tm date = {
+        .tm_year = 2026 - 1900, .tm_mon = 0, .tm_mday = day,
+        .tm_hour = hour, .tm_min = minute, .tm_isdst = -1
+    };
+    return mktime(&date);
+}
+
+static int test_deepseek_budget_pacing(void) {
+    AppConfig cfg;
+    config_init_defaults(&cfg);
+    DeepSeekBudgetSettings *settings = &cfg.deepseek_budget;
+    CHECK(settings->mode == DEEPSEEK_BUDGET_DAILY && settings->limits[DEEPSEEK_CNY][0] == 250);
+    CHECK(settings->limits[DEEPSEEK_CNY][1] == 5050 && settings->limits[DEEPSEEK_USD][0] == -1);
+    settings->limits[DEEPSEEK_CNY][0] = 500;
+
+    DeepSeekBudgetLedger ledger = {0};
+    DeepSeekWalletSample sample = {
+        .credential_id = 23, .source = DEEPSEEK_HARNESS, .displayed_currency = DEEPSEEK_CNY,
+        .amounts = {{3000, 666, true}, {199, 100, true}}
+    };
+    time_t noon = january_local(5, 12, 0);
+    CHECK(deepseek_budget_record(&ledger, &sample, january_local(5, 0, 0)));
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){2860, 806, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, noon));
+    CHECK(!deepseek_budget_record(&ledger, &sample, noon));
+    CHECK(!deepseek_budget_record(&ledger, &sample, noon - 1));
+    DeepSeekBudgetView view = deepseek_budget_view(&ledger, &sample, settings, noon);
+    CHECK(view.has_balance && view.has_budget && !view.estimated && !view.partial);
+    CHECK(view.spent_cents == 140 && view.remaining_cents == 360 && view.target_cents == 2750);
+    CHECK(view.peak_cents == 3000 && fabs(view.balance_pct - 95.3333333) < 1e-6);
+    CHECK(fabs(view.marker_pct - 91.6666667) < 1e-6);
+    CHECK(!view.ahead_of_pace && !view.over_budget);
+    CHECK(deepseek_budget_view(&ledger, &sample, settings, noon + 3600).target_cents < 2750);
+
+    /* Same refresh sees an increase in both wallet balance and cumulative spend. */
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){5100, 966, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, noon + 60));
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 60);
+    CHECK(view.spent_cents == 300 && view.peak_cents == 5100 && view.balance_pct == 100.0);
+    CHECK(view.ahead_of_pace && !view.over_budget && view.marker_pct == 100.0);
+    /* A balance decrease with no new charge (e.g. expired credit) updates only the arc. */
+    sample.amounts[DEEPSEEK_CNY].balance_cents = 4500;
+    CHECK(deepseek_budget_record(&ledger, &sample, noon + 61));
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 61);
+    CHECK(view.spent_cents == 300 && view.balance_pct < 100.0);
+    settings->limits[DEEPSEEK_CNY][0] = 0;
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 61);
+    CHECK(view.has_budget && view.over_budget && view.remaining_cents == -300);
+    settings->mode = DEEPSEEK_BUDGET_OFF;
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 61);
+    CHECK(view.has_balance && !view.has_budget && view.marker_pct < 0.0);
+
+    /* Accounts, currencies and sources have independent scales. */
+    settings->mode = DEEPSEEK_BUDGET_DAILY;
+    sample.displayed_currency = DEEPSEEK_USD;
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 61);
+    CHECK(view.has_balance && !view.has_budget && view.peak_cents == 199);
+    settings->limits[DEEPSEEK_USD][0] = 700;
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 61);
+    CHECK(view.has_budget && view.target_cents == 0 && view.marker_pct == 0.0);
+    sample.displayed_currency = DEEPSEEK_CNY;
+    sample.source = DEEPSEEK_API;
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){2100, -1, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, noon));
+    sample.amounts[DEEPSEEK_CNY].balance_cents = 1950;
+    CHECK(deepseek_budget_record(&ledger, &sample, noon + 30));
+    sample.amounts[DEEPSEEK_CNY].balance_cents = 2200;
+    CHECK(deepseek_budget_record(&ledger, &sample, noon + 60));
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 60);
+    CHECK(view.estimated && view.partial && view.spent_cents == 150 && view.peak_cents == 2200);
+    sample.credential_id = 50;
+    sample.amounts[DEEPSEEK_CNY].balance_cents = 995;
+    CHECK(deepseek_budget_record(&ledger, &sample, noon + 60));
+    view = deepseek_budget_view(&ledger, &sample, settings, noon + 60);
+    CHECK(view.spent_cents == 0 && view.peak_cents == 995 && view.partial);
+    CHECK(ledger.entries[DEEPSEEK_HARNESS][DEEPSEEK_CNY].peak_cents == 5100);
+    return 0;
+}
+
+static int test_deepseek_budget_rollovers(void) {
+    AppConfig cfg;
+    config_init_defaults(&cfg);
+    DeepSeekBudgetLedger ledger = {0};
+    DeepSeekWalletSample sample = {
+        .source = DEEPSEEK_HARNESS, .credential_id = 23, .displayed_currency = DEEPSEEK_CNY,
+        .amounts = {{5000, 1000, true}}
+    };
+    time_t monday_start = january_local(5, 0, 0);
+    time_t tuesday_start = january_local(6, 0, 0);
+    CHECK(deepseek_budget_record(&ledger, &sample, monday_start));
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){4850, 1150, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, tuesday_start - 60));
+
+    DeepSeekBudgetSettings *settings = &cfg.deepseek_budget;
+    DeepSeekBudgetView view = deepseek_budget_view(&ledger, &sample, settings, tuesday_start);
+    CHECK(view.spent_cents == 0 && view.partial);
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){4750, 1250, true};
+    time_t tuesday_first = tuesday_start + 60;
+    CHECK(deepseek_budget_record(&ledger, &sample, tuesday_first));
+    view = deepseek_budget_view(&ledger, &sample, settings, tuesday_first);
+    CHECK(view.spent_cents == 0 && view.partial && view.peak_cents == 5000);
+    settings->mode = DEEPSEEK_BUDGET_WEEKLY;
+    view = deepseek_budget_view(&ledger, &sample, settings, tuesday_first);
+    CHECK(view.spent_cents == 250 && !view.partial);
+
+    /* When the cumulative counter resets, ignore the decrease and rebase future charges. */
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){4640, 20, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, tuesday_first + 10));
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){4590, 70, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, tuesday_first + 20));
+    view = deepseek_budget_view(&ledger, &sample, settings, tuesday_first + 20);
+    CHECK(view.spent_cents == 300 && view.partial && !view.estimated);
+    /* If a counter is missing for part of the period, keep the estimate label when it returns. */
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){4580, -1, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, tuesday_first + 30));
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){4570, 90, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, tuesday_first + 40));
+    view = deepseek_budget_view(&ledger, &sample, settings, tuesday_first + 40);
+    CHECK(view.spent_cents == 320 && view.estimated);
+
+    /* Unchanged cumulative spend across Monday midnight supplies a clean baseline. */
+    CHECK(deepseek_budget_record(&ledger, &sample, january_local(11, 23, 59)));
+    CHECK(deepseek_budget_record(&ledger, &sample, january_local(12, 0, 1)));
+    view = deepseek_budget_view(&ledger, &sample, settings, january_local(12, 0, 1));
+    CHECK(view.spent_cents == 0 && !view.partial && !view.estimated && view.peak_cents == 5000);
+    return 0;
+}
+
+static int test_deepseek_budget_ini(void) {
+    wchar_t ini[MAX_PATH * 2];
+    config_get_ini_path(ini, ARRAYSIZE(ini));
+    CHECK(WritePrivateProfileStringW(L"Window", L"PosX", L"-1260", ini));
+    AppConfig cfg;
+    config_load(&cfg);
+    CHECK(cfg.pos_x == -1260 && cfg.deepseek_budget.mode == DEEPSEEK_BUDGET_DAILY);
+    CHECK(cfg.deepseek_budget.limits[DEEPSEEK_CNY][0] == 250);
+    cfg.deepseek_budget.mode = DEEPSEEK_BUDGET_WEEKLY;
+    cfg.deepseek_budget.limits[DEEPSEEK_CNY][1] = 1234;
+    cfg.deepseek_budget.limits[DEEPSEEK_USD][0] = 0;
+    config_save(&cfg);
+
+    DeepSeekBudgetLedger ledger = {0};
+    DeepSeekWalletSample sample = {
+        .credential_id = 15, .source = DEEPSEEK_HARNESS, .displayed_currency = DEEPSEEK_CNY,
+        .amounts = {{6200, 999, true}}
+    };
+    time_t noon = january_local(5, 12, 0);
+    CHECK(deepseek_budget_record(&ledger, &sample, noon));
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){6000, 1199, true};
+    CHECK(deepseek_budget_record(&ledger, &sample, noon + 60));
+    CHECK(config_save_deepseek_ledger(&ledger));
+    AppConfig restored_cfg;
+    DeepSeekBudgetLedger restored;
+    config_load(&restored_cfg);
+    config_load_deepseek_ledger(&restored);
+    CHECK(restored_cfg.deepseek_budget.mode == DEEPSEEK_BUDGET_WEEKLY);
+    CHECK(restored_cfg.deepseek_budget.limits[DEEPSEEK_CNY][1] == 1234);
+    CHECK(restored_cfg.deepseek_budget.limits[DEEPSEEK_USD][0] == 0);
+    CHECK(WritePrivateProfileStringW(L"DeepSeekBudget", L"DailyCnyCents", L"100000001", ini));
+    config_load(&restored_cfg);
+    CHECK(restored_cfg.deepseek_budget.limits[DEEPSEEK_CNY][0] == 250);
+    CHECK(memcmp(&ledger, &restored, sizeof(ledger)) == 0);
+    CHECK(!deepseek_budget_record(&restored, &sample, noon + 60));
+    sample.amounts[DEEPSEEK_CNY] = (DeepSeekWalletAmount){5950, 1249, true};
+    CHECK(deepseek_budget_record(&restored, &sample, noon + 120));
+    DeepSeekBudgetView view = deepseek_budget_view(&restored, &sample, &restored_cfg.deepseek_budget, noon + 120);
+    CHECK(view.spent_cents == 250 && view.remaining_cents == 984 && view.peak_cents == 6200);
+    CHECK(WritePrivateProfileStringW(L"DeepSeekBudget", L"LedgerV1", L"invalid", ini));
+    config_load_deepseek_ledger(&restored);
+    ledger = (DeepSeekBudgetLedger){0};
+    CHECK(memcmp(&ledger, &restored, sizeof(ledger)) == 0);
+    CHECK(DeleteFileW(ini));
+    return 0;
+}
+
 int main(void) {
     /* 1. JSON parser valid + malformed + Unicode surrogate + strict number tests */
     {
@@ -238,6 +414,11 @@ int main(void) {
             ag->groups[i].primary.valid = true;
             ag->groups[i].secondary.valid = true;
         }
+        ProviderQuota *wallet = &snap.providers[PROV_DEEPSEEK];
+        wallet->is_balance_mode = true;
+        wallet->deepseek_budget = (DeepSeekBudgetView){
+            .mode = DEEPSEEK_BUDGET_DAILY, .has_balance = true, .has_budget = true, .estimated = true
+        };
 
         const SIZE small = {1024, 728};
         const SIZE large = {1920, 1440};
@@ -282,6 +463,9 @@ int main(void) {
         CHECK(amount[0] == L'\0');
     }
 
-    printf("ALL 10 UNIT TEST GROUPS PASSED\n");
+    CHECK(test_deepseek_budget_pacing() == 0);
+    CHECK(test_deepseek_budget_rollovers() == 0);
+    CHECK(test_deepseek_budget_ini() == 0);
+    printf("ALL 13 UNIT TEST GROUPS PASSED\n");
     return 0;
 }
