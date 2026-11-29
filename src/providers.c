@@ -19,6 +19,18 @@ static int clamp_remaining(double used_percent) {
     return rem;
 }
 
+static uint64_t credential_fingerprint(const char *credential) {
+    BYTE hash[32];
+    DWORD hash_len = sizeof(hash);
+    size_t len = strlen(credential);
+    if (len > MAXDWORD ||
+        !CryptHashCertificate2(L"SHA256", 0, NULL, (const BYTE *)credential,
+                               (DWORD)len, hash, &hash_len) || hash_len != sizeof(hash)) return 0;
+    uint64_t id;
+    memcpy(&id, hash, sizeof(id));
+    return id ? id : 1;
+}
+
 static void make_window_label(int duration_mins, wchar_t *out, size_t cap) {
     if (duration_mins >= 40320 && duration_mins <= 46080) {
         wcsncpy(out, L"本月", cap - 1);
@@ -410,6 +422,8 @@ enum {
     AGY_RESET_TOLERANCE_SECS = 60
 };
 
+static const wchar_t *const agy_group_names[] = {L"Gemini 模型", L"Claude / GPT"};
+
 static void keep_tightest_antigravity_window(QuotaWindow *window, const QuotaWindow *candidate) {
     if (candidate->valid && (!window->valid || candidate->used_percent > window->used_percent ||
         (fabs(candidate->used_percent - window->used_percent) < 1e-6 && candidate->resets_at > 0.0 &&
@@ -418,10 +432,25 @@ static void keep_tightest_antigravity_window(QuotaWindow *window, const QuotaWin
     }
 }
 
-static char *extract_agy_token_from_json(const char *raw, bool *has_credentials) {
-    if (!raw) return NULL;
+typedef struct {
+    char *access_token;
+    uint64_t account_id;
+    bool has_credentials;
+} AntigravityLogin;
+
+static uint64_t antigravity_account_id(const char *email) {
+    if (!email || !*email || strlen(email) >= 256) return 0;
+    char normalized[256];
+    size_t i = 0;
+    for (; email[i]; i++) normalized[i] = (char)tolower((unsigned char)email[i]);
+    normalized[i] = '\0';
+    return credential_fingerprint(normalized);
+}
+
+static void read_antigravity_login(const char *raw, AntigravityLogin *login) {
+    if (!raw) return;
     JsonVal *doc = json_parse(raw);
-    if (!doc) return NULL;
+    if (!doc) return;
 
     const char *tok = NULL;
     double expiry_secs = 0.0;
@@ -439,50 +468,40 @@ static char *extract_agy_token_from_json(const char *raw, bool *has_credentials)
         }
     }
 
-    char *result = NULL;
     if (tok && *tok) {
-        *has_credentials = true;
-        double now = now_unix_secs();
-        if (expiry_secs <= 0.0 || expiry_secs > now) {
-            result = _strdup(tok);
+        const char *email = json_as_str(json_get(doc, "id_token_email"));
+        if (!email || !*email) email = json_as_str(json_get(doc, "email"));
+        uint64_t account = antigravity_account_id(email);
+        if (!login->account_id) login->account_id = account;
+        login->has_credentials = true;
+        if (login->account_id == account && (expiry_secs <= 0.0 || expiry_secs > now_unix_secs())) {
+            login->access_token = _strdup(tok);
         }
     }
     json_free(doc);
-    return result;
 }
 
-static char *load_antigravity_access_token(bool *has_credentials) {
+static AntigravityLogin load_antigravity_login(void) {
+    AntigravityLogin login = {0};
     /* 1. Windows Credential Manager "gemini:antigravity" (Antigravity 2.x default) */
-    char *cred_raw = credman_read_utf8(L"gemini:antigravity");
-    if (cred_raw) {
-        char *tok = extract_agy_token_from_json(cred_raw, has_credentials);
-        free(cred_raw);
-        if (tok) return tok;
-    }
+    char *raw = credman_read_utf8(L"gemini:antigravity");
+    read_antigravity_login(raw, &login);
+    free(raw);
 
-    /* 2. OpenBot / Antigravity app-data token file */
+    /* 2. Legacy Antigravity and Gemini OAuth files */
     wchar_t home[MAX_PATH] = {0};
-    if (get_user_home_w(home, MAX_PATH)) {
-        wchar_t p1[MAX_PATH * 2];
-        _snwprintf(p1, MAX_PATH * 2, L"%ls\\.gemini\\antigravity\\antigravity-oauth-token", home);
-        p1[MAX_PATH * 2 - 1] = L'\0';
-        char *raw = read_file_all_w(p1, 128 * 1024);
-        if (raw) {
-            char *tok = extract_agy_token_from_json(raw, has_credentials);
+    const wchar_t *const paths[] = {L"\\.gemini\\antigravity\\antigravity-oauth-token", L"\\.gemini\\oauth_creds.json"};
+    if (!login.access_token && get_user_home_w(home, ARRAYSIZE(home))) {
+        for (size_t i = 0; i < ARRAYSIZE(paths) && !login.access_token; i++) {
+            wchar_t path[MAX_PATH * 2];
+            _snwprintf(path, ARRAYSIZE(path), L"%ls%ls", home, paths[i]);
+            path[ARRAYSIZE(path) - 1] = L'\0';
+            raw = read_file_all_w(path, 128 * 1024);
+            read_antigravity_login(raw, &login);
             free(raw);
-            if (tok) return tok;
-        }
-        /* 3. ~/.gemini/oauth_creds.json */
-        _snwprintf(p1, MAX_PATH * 2, L"%ls\\.gemini\\oauth_creds.json", home);
-        p1[MAX_PATH * 2 - 1] = L'\0';
-        raw = read_file_all_w(p1, 128 * 1024);
-        if (raw) {
-            char *tok = extract_agy_token_from_json(raw, has_credentials);
-            free(raw);
-            if (tok) return tok;
         }
     }
-    return NULL;
+    return login;
 }
 
 static void set_antigravity_result(ProviderQuota *out, const char *plan, const wchar_t *source) {
@@ -504,17 +523,12 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
 static char   s_agy_cached_project[256] = {0};
 static char   s_agy_cached_tier[64]     = {0};
 static time_t s_agy_cached_at           = 0;
+static uint64_t s_agy_cached_token_id   = 0;
 
-static bool fetch_antigravity_cloud(ProviderQuota *out, bool force,
-                                    bool *has_credentials, bool *expired) {
-    char *access_token = load_antigravity_access_token(has_credentials);
-    if (!access_token) {
-        *expired = *has_credentials;
-        return false;
-    }
-
-    wchar_t *wtoken = utf8_to_wide(access_token);
-    free(access_token);
+static bool fetch_antigravity_cloud(ProviderQuota *out, bool force, const AntigravityLogin *login) {
+    if (!login->access_token) return false;
+    uint64_t token_id = credential_fingerprint(login->access_token);
+    wchar_t *wtoken = utf8_to_wide(login->access_token);
     if (!wtoken) return false;
 
     size_t hcap = wcslen(wtoken) + 320;
@@ -537,8 +551,9 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force,
        if that fails, invalidate cache and run pass 1 starting from loadCodeAssist. */
     for (int pass = 0; pass < 2; pass++) {
         time_t now_t = time(NULL);
-        bool use_cache = (pass == 0 && !force && s_agy_cached_project[0] != '\0' &&
-                          s_agy_cached_at > 0 && (now_t - s_agy_cached_at) < 1800);
+        bool use_cache = pass == 0 && !force && token_id && token_id == s_agy_cached_token_id &&
+                         s_agy_cached_project[0] && s_agy_cached_at > 0 &&
+                         now_t >= s_agy_cached_at && (now_t - s_agy_cached_at) < 1800;
         char project_buf[256] = {0};
         tier_buf[0] = '\0';
 
@@ -580,6 +595,7 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force,
                 snprintf(project_buf, sizeof(project_buf), "%s", project);
                 snprintf(s_agy_cached_project, sizeof(s_agy_cached_project), "%s", project);
                 s_agy_cached_at = now_t;
+                s_agy_cached_token_id = token_id;
             }
             if (tier_name && *tier_name) {
                 snprintf(tier_buf, sizeof(tier_buf), "%s", tier_name);
@@ -650,8 +666,30 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force,
     if (!j2) return false;
     bool found = apply_antigravity_summary(out, j2, requested_at);
     json_free(j2);
-    if (found) set_antigravity_result(out, tier_buf, L"Cloud Code Assist");
+    if (found) {
+        out->antigravity_account_id = login->account_id;
+        set_antigravity_result(out, tier_buf, L"Cloud Code Assist");
+    }
     return found;
+}
+
+static int antigravity_bucket_duration(const JsonVal *bucket) {
+    const char *window = json_as_str(json_get(bucket, "window"));
+    if (window && *window) {
+        if (_stricmp(window, "weekly") == 0 || _stricmp(window, "week") == 0 ||
+            _stricmp(window, "7d") == 0 || _stricmp(window, "7-day") == 0 ||
+            _stricmp(window, "7 days") == 0 || _stricmp(window, "7 day") == 0) return AGY_WEEK_MINS;
+        if (_stricmp(window, "5h") == 0 || _stricmp(window, "5-h") == 0 ||
+            _stricmp(window, "5-hour") == 0 || _stricmp(window, "5 hours") == 0 ||
+            _stricmp(window, "5 hour") == 0 || _stricmp(window, "five-hour") == 0) return AGY_SHORT_MINS;
+        return 0;
+    }
+    const char *label = json_as_str(json_get(bucket, "displayName"));
+    if (label && (str_icontains(label, "weekly") || str_icontains(label, "7 day") ||
+                  str_icontains(label, "7-day"))) return AGY_WEEK_MINS;
+    if (label && (str_icontains(label, "5h") || str_icontains(label, "5 hour") ||
+                  str_icontains(label, "five-hour"))) return AGY_SHORT_MINS;
+    return 0;
 }
 
 static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary, double requested_at) {
@@ -660,10 +698,6 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
 
     QuotaGroup parsed[MAX_GROUPS];
     int gcount = 0;
-    int gemini_idx = -1;
-    int tightest_idx = 0;
-    double tightest_used = -1.0;
-
     for (size_t i = 0; i < n_groups && gcount < MAX_GROUPS; i++) {
         const JsonVal *g = json_at(groups, i);
         const char *gname = json_as_str(json_get(g, "displayName"));
@@ -673,9 +707,9 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
         memset(&qg, 0, sizeof(qg));
         /* Friendly concise display names */
         if (_stricmp(gname, "Gemini Models") == 0) {
-            wcsncpy(qg.name, L"Gemini 模型", MAX_LABEL_LEN - 1);
+            wcscpy(qg.name, agy_group_names[0]);
         } else if (str_icontains(gname, "Claude") && str_icontains(gname, "GPT")) {
-            wcsncpy(qg.name, L"Claude / GPT", MAX_LABEL_LEN - 1);
+            wcscpy(qg.name, agy_group_names[1]);
         } else {
             utf8_to_wide_buf(gname, qg.name, MAX_LABEL_LEN);
         }
@@ -684,38 +718,20 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
         size_t nb = json_len(buckets);
         for (size_t b = 0; b < nb; b++) {
             const JsonVal *bk = json_at(buckets, b);
+            bool disabled = false;
+            json_as_bool(json_get(bk, "disabled"), &disabled);
+            int dur_mins = antigravity_bucket_duration(bk);
+            if (disabled || !dur_mins) continue;
             double rem_frac = 0.0;
             bool has_frac = json_as_num(json_get(bk, "remainingFraction"), &rem_frac);
             const char *reset_str = json_as_str(json_get(bk, "resetTime"));
             double reset_ts = reset_str ? parse_iso8601_utc(reset_str) : 0.0;
             double cache_expires_at = reset_ts;
-            bool disabled = false;
-            json_as_bool(json_get(bk, "disabled"), &disabled);
-
-            if (!has_frac) {
-                /* OpenBot omittedFraction(): resetTime valid & not disabled & no remainingAmount => 0 */
-                if (reset_ts > 0.0 && !disabled && !json_get(bk, "remainingAmount")) {
-                    rem_frac = 0.0;
-                    has_frac = true;
-                } else {
-                    continue;
-                }
-            }
-
-            const char *win_str = json_as_str(json_get(bk, "window"));
-            const char *disp_str = json_as_str(json_get(bk, "displayName"));
             const char *desc_str = json_as_str(json_get(bk, "description"));
-            char combo[256];
-            snprintf(combo, sizeof(combo), "%s %s", win_str ? win_str : "", disp_str ? disp_str : "");
-
-            int dur_mins = 0;
-            if (str_icontains(combo, "week") || str_icontains(combo, "7d") ||
-                str_icontains(combo, "7-day") || str_icontains(combo, "7 day")) {
-                dur_mins = AGY_WEEK_MINS;
-            } else if (str_icontains(combo, "5h") || str_icontains(combo, "5-h") ||
-                       str_icontains(combo, "5 hour") || str_icontains(combo, "five")) {
-                dur_mins = AGY_SHORT_MINS;
-            }
+            /* Proto3 may omit a zero remaining fraction when it provides a reset. */
+            if (!has_frac && (json_get(bk, "remainingFraction") || reset_ts <= 0.0 ||
+                              json_get(bk, "remainingAmount"))) continue;
+            if (!isfinite(rem_frac) || rem_frac < 0.0 || rem_frac > 1.0) continue;
 
             /* OpenBot untouchedRollingReset() filter */
             if (rem_frac >= 0.9999 && (!desc_str || !*desc_str) && dur_mins > 0 && reset_ts > 0.0) {
@@ -733,28 +749,11 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
             keep_tightest_antigravity_window(dst, &w);
         }
 
-        if (qg.primary.valid || qg.secondary.valid) {
-            if (gemini_idx < 0 && str_icontains(gname, "gemini")) {
-                gemini_idx = gcount;
-            }
-            double max_u = 0.0;
-            if (qg.primary.valid && qg.primary.used_percent > max_u) max_u = qg.primary.used_percent;
-            if (qg.secondary.valid && qg.secondary.used_percent > max_u) max_u = qg.secondary.used_percent;
-            if (max_u > tightest_used) {
-                tightest_used = max_u;
-                tightest_idx = gcount;
-            }
-            parsed[gcount++] = qg;
-        }
+        if (qg.primary.valid || qg.secondary.valid) parsed[gcount++] = qg;
     }
     if (gcount == 0) return false;
-
-    int sel = (gemini_idx >= 0) ? gemini_idx : tightest_idx;
-    out->primary = parsed[sel].primary;
-    out->secondary = parsed[sel].secondary;
     out->group_count = gcount;
-    for (int i = 0; i < gcount; i++) out->groups[i] = parsed[i];
-
+    memcpy(out->groups, parsed, (size_t)gcount * sizeof(*parsed));
     return true;
 }
 
@@ -775,24 +774,80 @@ static const char *antigravity_plan_name(const JsonVal *user_status) {
     return json_as_str(json_get(json_get(json_get(user_status, "planStatus"), "planInfo"), "planName"));
 }
 
-static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *user_status,
-                                            double requested_at) {
-    static const wchar_t *const names[] = {L"Gemini 模型", L"Claude / GPT"};
-    QuotaGroup groups[ARRAYSIZE(names)] = {0};
-    const QuotaGroup *previous[ARRAYSIZE(names)] = {0};
-    for (size_t i = 0; i < ARRAYSIZE(names); i++) {
-        wcsncpy(groups[i].name, names[i], MAX_LABEL_LEN - 1);
-        for (int j = 0; j < out->group_count && j < MAX_GROUPS; j++) {
-            if (wcscmp(out->groups[j].name, names[i]) == 0) {
-                previous[i] = &out->groups[j];
-                break;
+static bool antigravity_weekly_plan(const wchar_t *plan) {
+    return _wcsicmp(plan, L"Free") == 0 || _wcsicmp(plan, L"Plus") == 0 ||
+           _wcsicmp(plan, L"Google AI Plus") == 0;
+}
+
+static const QuotaGroup *find_antigravity_group(const ProviderQuota *quota, const wchar_t *name) {
+    if (!quota) return NULL;
+    for (int i = 0; i < quota->group_count; i++) {
+        if (_wcsicmp(quota->groups[i].name, name) == 0) return &quota->groups[i];
+    }
+    return NULL;
+}
+
+static bool antigravity_plans_match(const ProviderQuota *first, const ProviderQuota *second) {
+    return _wcsicmp(first->plan_label, second->plan_label) == 0 ||
+           (!antigravity_weekly_plan(first->plan_label) && !antigravity_weekly_plan(second->plan_label) &&
+            (wcscmp(first->plan_label, L"Google AI") == 0 || wcscmp(second->plan_label, L"Google AI") == 0));
+}
+
+static void update_antigravity_dial(ProviderQuota *quota) {
+    const QuotaGroup *selected = find_antigravity_group(quota, agy_group_names[0]);
+    double peak = -1.0;
+    if (!selected) {
+        for (int i = 0; i < quota->group_count; i++) {
+            const QuotaGroup *group = &quota->groups[i];
+            double used = fmax(group->primary.valid ? group->primary.used_percent : 0.0,
+                               group->secondary.valid ? group->secondary.used_percent : 0.0);
+            if (used > peak) {
+                peak = used;
+                selected = group;
             }
         }
     }
+    quota->primary = selected ? selected->primary : (QuotaWindow){0};
+    quota->secondary = selected ? selected->secondary : (QuotaWindow){0};
+}
 
-    const char *plan = antigravity_plan_name(user_status);
-    bool weekly_only = plan && (_stricmp(plan, "Free") == 0 || _stricmp(plan, "Plus") == 0 ||
-                               _stricmp(plan, "Google AI Plus") == 0);
+static void merge_antigravity_groups(ProviderQuota *target, const ProviderQuota *source,
+                                     bool from_cache, double now) {
+    for (int i = 0; i < source->group_count; i++) {
+        const QuotaGroup *from = &source->groups[i];
+        int index = 0;
+        while (index < target->group_count && _wcsicmp(target->groups[index].name, from->name) != 0) index++;
+        if (index == MAX_GROUPS) continue;
+        QuotaGroup *to = &target->groups[index];
+        bool adding = index == target->group_count;
+        if (adding) {
+            *to = (QuotaGroup){0};
+            wcscpy(to->name, from->name);
+        }
+        if (from_cache) {
+            quota_merge_cached_group_windows(to, from, now);
+        } else {
+            if (!to->primary.valid && from->primary.valid) to->primary = from->primary;
+            if (!to->secondary.valid && from->secondary.valid) to->secondary = from->secondary;
+        }
+        if (adding && (to->primary.valid || to->secondary.valid)) target->group_count++;
+    }
+}
+
+static bool antigravity_has_complete_quota(const ProviderQuota *quota) {
+    bool weekly_only = antigravity_weekly_plan(quota->plan_label);
+    for (size_t i = 0; i < ARRAYSIZE(agy_group_names); i++) {
+        const QuotaGroup *group = find_antigravity_group(quota, agy_group_names[i]);
+        if (!group || !group->secondary.valid || (!weekly_only && !group->primary.valid)) return false;
+    }
+    return true;
+}
+
+static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *user_status,
+                                            const ProviderQuota *previous, double requested_at) {
+    QuotaGroup groups[ARRAYSIZE(agy_group_names)] = {0};
+    for (size_t i = 0; i < ARRAYSIZE(agy_group_names); i++) wcscpy(groups[i].name, agy_group_names[i]);
+    bool weekly_only = antigravity_weekly_plan(out->plan_label);
     const JsonVal *models = json_get(json_get(user_status, "cascadeModelConfigData"), "clientModelConfigs");
     for (size_t i = 0; i < json_len(models); i++) {
         const JsonVal *model = json_at(models, i);
@@ -813,12 +868,13 @@ static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *us
         if (!json_as_num(json_get(info, "remainingFraction"), &remaining) && resets_at <= 0.0) continue;
 
         double seconds_left = resets_at - requested_at;
-        const QuotaWindow *cached_week = previous[group] ? &previous[group]->secondary : NULL;
+        const QuotaGroup *prior_group = find_antigravity_group(previous, agy_group_names[group]);
+        const QuotaWindow *cached_week = prior_group ? &prior_group->secondary : NULL;
         /* Local model quotas have a reset time and a fraction. A long reset, or one that
            still matches the cached weekly reset, must not be displayed as five hours. */
         bool same_week = quota_window_is_unexpired(cached_week, requested_at) && seconds_left > 0.0 &&
                          cached_week->duration_mins == AGY_WEEK_MINS &&
-                         fabs(cached_week->resets_at - resets_at) <= AGY_RESET_TOLERANCE_SECS;
+                         fabs(quota_window_raw_reset(cached_week) - resets_at) <= AGY_RESET_TOLERANCE_SECS;
         bool long_window = weekly_only || same_week ||
                            seconds_left > AGY_SHORT_MINS * 60.0 + AGY_RESET_TOLERANCE_SECS;
         int duration = long_window ? AGY_WEEK_MINS : AGY_SHORT_MINS;
@@ -841,22 +897,18 @@ static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *us
     int count = 0;
     for (size_t i = 0; i < ARRAYSIZE(groups); i++) {
         if (!groups[i].primary.valid && !groups[i].secondary.valid) continue;
-        quota_merge_cached_group_windows(&groups[i], previous[i], requested_at);
-        /* Pack only the locally observed groups. Gemini takes precedence in the dock summary. */
+        /* Pack the locally observed groups. */
         groups[count++] = groups[i];
     }
     if (count == 0) return false;
 
     memcpy(out->groups, groups, (size_t)count * sizeof(QuotaGroup));
     out->group_count = count;
-    out->primary = groups[0].primary;
-    out->secondary = groups[0].secondary;
-    set_antigravity_result(out, plan, L"本地客户端");
     return true;
 }
 
 static JsonVal *fetch_antigravity_local_rpc(const wchar_t *path, const wchar_t *headers,
-                                          double http_port, double https_port) {
+                                          double http_port, double https_port, bool *denied) {
     static const char body[] = "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\"}}";
     const double ports[] = {http_port, https_port};
     for (size_t i = 0; i < ARRAYSIZE(ports); i++) {
@@ -868,6 +920,7 @@ static JsonVal *fetch_antigravity_local_rpc(const wchar_t *path, const wchar_t *
         };
         HttpResponse response = {0};
         bool ok = http_win_send(&request, &response);
+        if (denied && ok && (response.status_code == 401 || response.status_code == 403)) *denied = true;
         JsonVal *document = ok && response.status_code == 200 && response.body ? json_parse(response.body) : NULL;
         http_response_free(&response);
         if (document) return document;
@@ -875,7 +928,8 @@ static JsonVal *fetch_antigravity_local_rpc(const wchar_t *path, const wchar_t *
     return NULL;
 }
 
-static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
+static bool fetch_antigravity_local_daemon(ProviderQuota *out, const ProviderQuota *previous,
+                                           bool *previous_hub_unreachable) {
     wchar_t home[MAX_PATH] = {0};
     if (!get_user_home_w(home, MAX_PATH)) return false;
 
@@ -935,7 +989,8 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
         json_as_num(json_get(h, "httpsPort"), &https_p);
         const char *csrf = json_as_str(json_get(h, "csrfToken"));
 
-        if (pid_d <= 0 || !is_pid_alive((DWORD)pid_d) || !csrf || !*csrf) {
+        if (!(pid_d >= 1.0 && pid_d <= MAXDWORD) || floor(pid_d) != pid_d ||
+            !is_pid_alive((DWORD)pid_d) || !csrf || !*csrf) {
             json_free(h);
             continue;
         }
@@ -952,21 +1007,41 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
         headers[511] = L'\0';
         free(wcsrf);
 
+        bool denied = false;
         JsonVal *summary = fetch_antigravity_local_rpc(
-            L"/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary", headers, http_p, https_p);
-        found = apply_antigravity_summary(out, json_get(summary, "response"), now_unix_secs());
-        json_free(summary);
-
+            L"/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary", headers, http_p, https_p, &denied);
+        double now = now_unix_secs();
         JsonVal *status = fetch_antigravity_local_rpc(
-            L"/exa.language_server_pb.LanguageServerService/GetUserStatus", headers, http_p, https_p);
-        const JsonVal *user = json_get(status, "userStatus");
-        if (found) {
-            set_antigravity_result(out, antigravity_plan_name(user), L"本地客户端");
-        } else {
-            found = apply_antigravity_local_status(out, user, now_unix_secs());
+            L"/exa.language_server_pb.LanguageServerService/GetUserStatus", headers, http_p, https_p, &denied);
+        if (!summary && !status) {
+            if (!denied && (DWORD)pid_d == previous->antigravity_hub_pid) *previous_hub_unreachable = true;
+            continue;
         }
+
+        const JsonVal *user = json_get(status, "userStatus");
+        set_antigravity_result(out, antigravity_plan_name(user), L"本地客户端");
+        out->antigravity_account_id = antigravity_account_id(json_as_str(json_get(user, "email")));
+        out->antigravity_hub_pid = (DWORD)pid_d;
+        const ProviderQuota *history = out->antigravity_account_id &&
+            out->antigravity_account_id == previous->antigravity_account_id &&
+            antigravity_plans_match(out, previous) ? previous : NULL;
+
+        found = apply_antigravity_summary(out, json_get(summary, "response"), now);
+        if (found) {
+            if (!antigravity_has_complete_quota(out)) {
+                ProviderQuota legacy = {.id = PROV_ANTIGRAVITY};
+                wcscpy(legacy.plan_label, out->plan_label);
+                if (apply_antigravity_local_status(&legacy, user, history, now)) {
+                    merge_antigravity_groups(out, &legacy, false, now);
+                }
+            }
+        } else {
+            found = apply_antigravity_local_status(out, user, history, now);
+        }
+        json_free(summary);
         json_free(status);
-        if (found) break;
+        if (found || out->antigravity_account_id) break;
+        out->antigravity_hub_pid = 0;
     }
     free(entries);
     return found;
@@ -998,47 +1073,64 @@ static bool retain_antigravity_cache(ProviderQuota *out) {
         if (group->primary.valid || group->secondary.valid) out->groups[count++] = *group;
     }
     out->group_count = count;
-    retain_antigravity_window(&out->primary, now);
-    retain_antigravity_window(&out->secondary, now);
     if (count == 0) return false;
-    if (!out->primary.valid && !out->secondary.valid) {
-        out->primary = out->groups[0].primary;
-        out->secondary = out->groups[0].secondary;
-    }
+    update_antigravity_dial(out);
     wcscpy(out->source_hint, L"缓存");
     return true;
 }
 
 void providers_fetch_antigravity(ProviderQuota *out, bool force) {
     if (!out) return;
-    bool has_credentials = false, expired = false;
-    ProviderQuota cloud = *out;
-    cloud.http_status = 0;
-    bool cloud_ok = fetch_antigravity_cloud(&cloud, force, &has_credentials, &expired);
-    int cloud_windows = cloud_ok ? antigravity_fresh_windows(&cloud) : 0;
-    if (cloud_ok && cloud_windows == 2 * cloud.group_count) {
-        *out = cloud;
+    ProviderQuota local = {.id = PROV_ANTIGRAVITY};
+    bool previous_hub_unreachable = false;
+    bool local_ok = fetch_antigravity_local_daemon(&local, out, &previous_hub_unreachable);
+    if (local_ok && antigravity_has_complete_quota(&local)) {
+        update_antigravity_dial(&local);
+        *out = local;
         return;
     }
-    if (fetch_antigravity_local_daemon(out) &&
-        (!cloud_ok || antigravity_fresh_windows(out) > cloud_windows)) return;
-    if (cloud_ok) {
-        *out = cloud;
-        return;
-    }
-    if (has_credentials && retain_antigravity_cache(out)) return;
 
-    out->http_status = cloud.http_status;
-    out->state = has_credentials ? STATE_ERROR : STATE_NO_AUTH;
-    out->primary = (QuotaWindow){0};
-    out->secondary = (QuotaWindow){0};
-    out->group_count = 0;
-    out->plan_label[0] = L'\0';
-    out->source_hint[0] = L'\0';
+    AntigravityLogin login = load_antigravity_login();
+    ProviderQuota cloud = {.id = PROV_ANTIGRAVITY};
+    bool same_account = local.antigravity_account_id && local.antigravity_account_id == login.account_id;
+    bool cloud_ok = (!local.antigravity_account_id || same_account) && fetch_antigravity_cloud(&cloud, force, &login);
+    bool expired = login.has_credentials && !login.access_token;
+    free(login.access_token);
+
+    ProviderQuota *latest = local_ok ? &local : cloud_ok ? &cloud : NULL;
+    double now = now_unix_secs();
+    if (local_ok && cloud_ok) {
+        if (same_account && antigravity_plans_match(&local, &cloud)) {
+            merge_antigravity_groups(&local, &cloud, false, now);
+        } else if (!local.antigravity_account_id &&
+                   antigravity_fresh_windows(&cloud) > antigravity_fresh_windows(&local)) {
+            latest = &cloud;
+        }
+    }
+    if (latest) {
+        if (!antigravity_has_complete_quota(latest) && latest->antigravity_account_id &&
+            latest->antigravity_account_id == out->antigravity_account_id &&
+            antigravity_plans_match(latest, out)) {
+            merge_antigravity_groups(latest, out, true, now);
+        }
+        update_antigravity_dial(latest);
+        *out = *latest;
+        return;
+    }
+
+    uint64_t current_account = local.antigravity_account_id ? local.antigravity_account_id : login.account_id;
+    bool same_cached_account = out->antigravity_account_id && current_account == out->antigravity_account_id;
+    bool local_continuity = !current_account && out->antigravity_account_id && previous_hub_unreachable;
+    bool compatible_plan = !local.antigravity_account_id || antigravity_plans_match(&local, out);
+    if (compatible_plan && (same_cached_account || local_continuity) && retain_antigravity_cache(out)) return;
+
+    bool known_login = login.has_credentials || local.antigravity_account_id || previous_hub_unreachable;
+    *out = (ProviderQuota){.id = PROV_ANTIGRAVITY, .http_status = cloud.http_status,
+                          .state = known_login ? STATE_ERROR : STATE_NO_AUTH};
     const wchar_t *message = L"未检测到反重力登录或运行中的客户端";
     if (expired || cloud.http_status == 401 || cloud.http_status == 403) {
         message = L"反重力登录不可用，请打开客户端后刷新";
-    } else if (has_credentials) {
+    } else if (known_login) {
         message = L"暂时无法读取反重力额度";
     }
     wcsncpy(out->status_msg, message, MAX_STATUS_LEN - 1);
@@ -1722,14 +1814,8 @@ static int deepseek_currency_index(const char *name) {
 }
 
 static int64_t deepseek_credential_id(const char *credential) {
-    BYTE hash[32];
-    DWORD hash_len = sizeof(hash);
-    size_t len = strlen(credential);
-    if (len > MAXDWORD ||
-        !CryptHashCertificate2(L"SHA256", 0, NULL, (const BYTE *)credential,
-                               (DWORD)len, hash, &hash_len) || hash_len != sizeof(hash)) return 0;
-    uint64_t id;
-    memcpy(&id, hash, sizeof(id));
+    uint64_t id = credential_fingerprint(credential);
+    if (!id) return 0;
     id &= (uint64_t)INT64_MAX;
     return id != 0 ? (int64_t)id : 1;
 }

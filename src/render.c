@@ -210,7 +210,7 @@ void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UI
 /* Draw a rounded progress arc with an optional 1%-precision pacing dot. */
 static void draw_progress_arc(GpGraphics *g, const ThemePalette *pal,
                               REAL cx, REAL cy, REAL radius, REAL stroke_w,
-                              double rem_exact, UsageTone tone, double pace_pct,
+                              double rem_exact, ARGB arc_col, double pace_pct,
                               REAL scale, REAL start_deg, REAL full_sweep) {
     const REAL dia = radius * 2.0f;
 
@@ -226,7 +226,6 @@ static void draw_progress_arc(GpGraphics *g, const ThemePalette *pal,
     if (rem_exact > 100.0) rem_exact = 100.0;
 
     if (rem_exact > 0.2) {
-        ARGB arc_col = tone_color(pal, tone);
         GpPen *arc_pen = NULL;
         if (GdipCreatePen1(arc_col, stroke_w, UnitPixel, &arc_pen) == GDIP_OK) {
             GdipSetPenStartCap(arc_pen, LineCapRound);
@@ -264,10 +263,12 @@ static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
                            REAL cx, REAL cy, REAL radius, REAL stroke_w,
                            const QuotaWindow *win, double now_secs,
                            bool show_pace, REAL scale, REAL start_deg, REAL full_sweep) {
-    double remaining = win->valid ? 100.0 - win->used_percent : 0.0;
-    UsageTone tone = quota_usage_tone(win->remaining_percent);
-    double pace = show_pace && win->valid ? quota_pace_remaining_pct(win, now_secs) : -1.0;
-    draw_progress_arc(g, pal, cx, cy, radius, stroke_w, remaining, tone, pace,
+    bool visible = quota_window_is_displayable(win, now_secs);
+    double remaining = visible ? 100.0 - win->used_percent : 0.0;
+    ARGB color = tone_color(pal, quota_usage_tone(win->remaining_percent));
+    if (win->cached) color = (color & 0x00FFFFFFu) | 0x90000000u;
+    double pace = show_pace && visible && !win->cached ? quota_pace_remaining_pct(win, now_secs) : -1.0;
+    draw_progress_arc(g, pal, cx, cy, radius, stroke_w, remaining, color, pace,
                       scale, start_deg, full_sweep);
 }
 
@@ -421,21 +422,22 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
         REAL arc_r  = 17.2f * s;
         REAL arc_sw = 3.0f * s;
 
-        bool has_any = pq->state == STATE_OK && (pq->is_balance_mode || pq->primary.valid || pq->secondary.valid);
+        bool primary = quota_window_is_displayable(&pq->primary, now_secs);
+        bool secondary = quota_window_is_displayable(&pq->secondary, now_secs);
+        bool has_any = pq->state == STATE_OK && (pq->is_balance_mode || primary || secondary);
         /* Copilot can have two quota pools in the same monthly window. Keep the
            premium pool on the dial and show the other pool in the details.
            Antigravity keeps both tracks when a source only supplies one period. */
         bool single = pid == PROV_COPILOT || pid == PROV_DEEPSEEK || pid == PROV_GROK ||
-                      (pid != PROV_ANTIGRAVITY && has_any &&
-                       !(pq->primary.valid && pq->secondary.valid));
+                      (pid != PROV_ANTIGRAVITY && has_any && !(primary && secondary));
         if (has_any) {
             if (pq->is_balance_mode) {
                 const DeepSeekBudgetView *budget = &pq->deepseek_budget;
                 double pace = cfg->show_pace_dots && budget->has_budget ? budget->marker_pct : -1.0;
                 draw_progress_arc(g, &pal, cx, cy, arc_r, arc_sw, budget->balance_pct,
-                                  deepseek_budget_tone(budget), pace, s, 135.0f, 270.0f);
+                                  tone_color(&pal, deepseek_budget_tone(budget)), pace, s, 135.0f, 270.0f);
             } else if (single) {
-                const QuotaWindow *window = pq->secondary.valid ? &pq->secondary : &pq->primary;
+                const QuotaWindow *window = secondary ? &pq->secondary : &pq->primary;
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw, window, now_secs,
                                cfg->show_pace_dots, s, 135.0f, 270.0f);
             } else {
@@ -540,15 +542,16 @@ void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int 
     }
 }
 
-static ARGB provider_worst_tone_color(const ThemePalette *pal, const ProviderQuota *pq) {
+static ARGB provider_worst_tone_color(const ThemePalette *pal, const ProviderQuota *pq, double now_secs) {
     if (!pq || pq->state == STATE_NO_AUTH || pq->state == STATE_LOADING) return pal->grip_dot;
     if (pq->state == STATE_ERROR) return pal->tone_critical;
     if (pq->is_balance_mode) return tone_color(pal, deepseek_budget_tone(&pq->deepseek_budget));
-    int worst = 100;
-    bool any = false;
-    if (pq->primary.valid)   { if (pq->primary.remaining_percent < worst)   worst = pq->primary.remaining_percent;   any = true; }
-    if (pq->secondary.valid) { if (pq->secondary.remaining_percent < worst) worst = pq->secondary.remaining_percent; any = true; }
-    if (!any) return pal->grip_dot;
+    bool primary = quota_window_is_displayable(&pq->primary, now_secs);
+    bool secondary = quota_window_is_displayable(&pq->secondary, now_secs);
+    if (!primary && !secondary) return pal->grip_dot;
+    int primary_remaining = primary ? pq->primary.remaining_percent : 100;
+    int secondary_remaining = secondary ? pq->secondary.remaining_percent : 100;
+    int worst = primary_remaining < secondary_remaining ? primary_remaining : secondary_remaining;
     return tone_color(pal, quota_usage_tone(worst));
 }
 
@@ -594,12 +597,13 @@ static void draw_collapsed_tab_contents(GpGraphics *g, const AppConfig *cfg, con
     REAL step  = 8.5f * s;
     REAL mcx   = px + pw * 0.5f;
     REAL mcy   = py + ph * 0.5f;
+    double now_secs = now_unix_secs();
     for (int i = 0; i < cnt; i++) {
         REAL off = ((REAL)i - (REAL)(cnt - 1) * 0.5f) * step;
         REAL dx = horiz ? (mcx + off) : mcx;
         REAL dy = horiz ? mcy : (mcy + off);
         ProviderId pid = (layout && i < layout->visible_count) ? layout->order[i] : PROV_CODEX;
-        ARGB dc = provider_worst_tone_color(&pal, &snap->providers[pid]);
+        ARGB dc = provider_worst_tone_color(&pal, &snap->providers[pid], now_secs);
         GpSolidFill *br = NULL;
         if (GdipCreateSolidFill(dc, &br) == GDIP_OK) {
             GdipFillEllipse(g, (GpBrush *)br, dx - dot_r, dy - dot_r, dot_r * 2.0f, dot_r * 2.0f);
@@ -936,9 +940,9 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
             const QuotaWindow *windows[] = {&gr->primary, &gr->secondary};
             const wchar_t *labels[] = {L"5小时", L"每周"};
             for (size_t i = 0; i < ARRAYSIZE(windows); i++) {
-                if (windows[i]->valid) {
+                if (quota_window_is_displayable(windows[i], now_secs)) {
                     draw_window_bar_row(g, pal, font_sm, font_sm_bold, windows[i], now_secs,
-                                        cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+                                        cfg->show_pace_dots && !windows[i]->cached, sub_x, sub_w, y, 21.0f * s, s);
                 } else {
                     draw_text_aligned(g, labels[i], font_sm, sub_x, y, 64.0f * s, 21.0f * s,
                                       pal->text_muted, StringAlignmentNear);

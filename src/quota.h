@@ -17,7 +17,7 @@
 
 #define APP_NAME_W        L"QuotaDock"
 #define APP_TITLE_W       L"QuotaDock - 订阅配额浮窗"
-#define APP_VERSION_W     L"1.1.3"
+#define APP_VERSION_W     L"1.1.4"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160
@@ -94,6 +94,8 @@ typedef struct {
     wchar_t       balance_detail[96];  /* e.g. "充值 ¥10.00 · 赠送 ¥2.50" */
     DeepSeekWalletSample deepseek_wallet;
     DeepSeekBudgetView   deepseek_budget;
+    uint64_t      antigravity_account_id;
+    DWORD         antigravity_hub_pid;
 
     time_t        last_updated;
     int           http_status;
@@ -218,15 +220,23 @@ static inline double quota_pace_remaining_pct(const QuotaWindow *w, double now_s
     return pct;
 }
 
+static inline double quota_window_raw_reset(const QuotaWindow *w) {
+    return w->cache_expires_at > 0.0 ? w->cache_expires_at : w->resets_at;
+}
+
 /* A dated cache entry can be used until its reset. Entries without a reset are not reusable. */
 static inline bool quota_window_is_unexpired(const QuotaWindow *w, double now_secs) {
-    return w && w->valid && (w->cache_expires_at > 0.0 ? w->cache_expires_at : w->resets_at) > now_secs;
+    return w && w->valid && quota_window_raw_reset(w) > now_secs;
+}
+
+static inline bool quota_window_is_displayable(const QuotaWindow *w, double now_secs) {
+    return w && w->valid && (!w->cached || quota_window_is_unexpired(w, now_secs));
 }
 
 /* A partial fallback may fill a missing window using a dated snapshot of the same group. */
 static inline void quota_merge_cached_group_windows(QuotaGroup *current, const QuotaGroup *previous,
                                                      double now_secs) {
-    if (!current || !previous || wcscmp(current->name, previous->name) != 0) return;
+    if (!current || !previous || _wcsicmp(current->name, previous->name) != 0) return;
     if (!current->primary.valid && quota_window_is_unexpired(&previous->primary, now_secs)) {
         current->primary = previous->primary;
         current->primary.cached = true;

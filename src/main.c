@@ -190,14 +190,16 @@ static void build_tray_tooltip(wchar_t *out, size_t cap) {
         const ProviderQuota *pq = &snap_copy.providers[pid];
         const wchar_t *sname = provider_short_name(pid);
         wchar_t item[48] = {0};
+        bool primary = pq->primary.valid && !pq->primary.cached;
+        bool secondary = pq->secondary.valid && !pq->secondary.cached;
         if (pq->state == STATE_OK && pq->is_balance_mode && pq->balance_primary[0]) {
             _snwprintf(item, 48, L"%ls %ls", sname, pq->balance_primary);
-        } else if (pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid)) {
-            if (pq->primary.valid && pq->secondary.valid) {
+        } else if (pq->state == STATE_OK && (primary || secondary)) {
+            if (primary && secondary) {
                 _snwprintf(item, 48, L"%ls %d%%/%d%%", sname,
                            pq->primary.remaining_percent, pq->secondary.remaining_percent);
             } else {
-                const QuotaWindow *w = pq->primary.valid ? &pq->primary : &pq->secondary;
+                const QuotaWindow *w = primary ? &pq->primary : &pq->secondary;
                 _snwprintf(item, 48, L"%ls %d%%", sname, w->remaining_percent);
             }
         } else if (pq->state == STATE_LOADING) {

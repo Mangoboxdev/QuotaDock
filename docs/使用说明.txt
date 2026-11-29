@@ -1,4 +1,4 @@
-QuotaDock 便携版 使用说明 (v1.1.3)
+QuotaDock 便携版 使用说明 (v1.1.4)
 ==================================
 
 1. 运行方式
@@ -41,7 +41,8 @@ QuotaDock 便携版 使用说明 (v1.1.3)
 4. 10 大平台凭证自动读取说明（无需手动填写密钥）
    - Codex：~/.codex/auth.json（或 %CODEX_HOME%\auth.json）
    - 反重力 (Antigravity) 使用 Windows 凭据 gemini:antigravity、~/.gemini 凭证或已登录的本地客户端。
-     云端额度缺失时读取客户端的额度汇总。临时保留的未重置额度会标记「缓存」。
+     优先读取客户端的额度汇总。同一账号的其他数据源可以补齐缺项。
+     临时保留的未重置额度会标记「缓存」，到达重置时间后停止显示。
    - Claude：CLAUDE_CODE_OAUTH_TOKEN / Windows 凭据 Claude Code-credentials / ~/.claude/.credentials.json
    - GitHub Copilot：COPILOT_GITHUB_TOKEN / Windows 凭据 (copilot-cli / gh:github.com) / github-copilot/{apps,hosts}.json
    - DeepSeek：~/.dsh/.credentials.yaml（DeepSeek Harness 平台登录态）或 DEEPSEEK_API_KEY
