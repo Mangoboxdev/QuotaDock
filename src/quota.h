@@ -212,42 +212,20 @@ static inline double quota_pace_remaining_pct(const QuotaWindow *w, double now_s
     return pct;
 }
 
-/* Check whether a cached quota window is still valid and has not passed its reset timestamp. */
+/* A dated cache entry can be used until its reset. Entries without a reset are not reusable. */
 static inline bool quota_window_is_unexpired(const QuotaWindow *w, double now_secs) {
-    if (!w || !w->valid) return false;
-    if (w->resets_at > 0.0 && w->resets_at <= now_secs) return false;
-    return true;
+    return w && w->valid && w->resets_at > now_secs;
 }
 
-/* Preserve unexpired weekly (secondary) windows from an earlier cloud snapshot when a
-   fallback source (e.g. Antigravity local daemon GetUserStatus) only reports 5-hour buckets. */
-static inline void quota_merge_cached_secondary(ProviderQuota *dst,
-                                                const QuotaGroup *prev_groups, int prev_gcount,
-                                                const QuotaWindow *prev_secondary,
-                                                double now_secs) {
-    if (!dst) return;
-    if (prev_groups && prev_gcount > 0) {
-        for (int i = 0; i < dst->group_count; i++) {
-            if (dst->groups[i].secondary.valid) continue;
-            for (int j = 0; j < prev_gcount; j++) {
-                if (wcscmp(dst->groups[i].name, prev_groups[j].name) == 0 &&
-                    quota_window_is_unexpired(&prev_groups[j].secondary, now_secs)) {
-                    dst->groups[i].secondary = prev_groups[j].secondary;
-                    break;
-                }
-            }
-        }
+/* A partial fallback may fill a missing window using a dated snapshot of the same group. */
+static inline void quota_merge_cached_group_windows(QuotaGroup *current, const QuotaGroup *previous,
+                                                     double now_secs) {
+    if (!current || !previous || wcscmp(current->name, previous->name) != 0) return;
+    if (!current->primary.valid && quota_window_is_unexpired(&previous->primary, now_secs)) {
+        current->primary = previous->primary;
     }
-    if (!dst->secondary.valid) {
-        for (int i = 0; i < dst->group_count; i++) {
-            if (dst->groups[i].secondary.valid) {
-                dst->secondary = dst->groups[i].secondary;
-                break;
-            }
-        }
-    }
-    if (!dst->secondary.valid && quota_window_is_unexpired(prev_secondary, now_secs)) {
-        dst->secondary = *prev_secondary;
+    if (!current->secondary.valid && quota_window_is_unexpired(&previous->secondary, now_secs)) {
+        current->secondary = previous->secondary;
     }
 }
 

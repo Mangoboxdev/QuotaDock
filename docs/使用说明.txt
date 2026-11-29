@@ -8,6 +8,7 @@ QuotaDock 便携版 使用说明 (v1.1.2)
 2. 看懂额度仪表与白点
    - 上圆弧（100°）= 短周期剩余额度（5小时滚动窗口 / Cursor Auto 池）
    - 下圆弧（208°）= 长周期剩余额度（每周 / 每月 / Cursor API 池）
+   - 反重力固定使用上下双弧。某个周期暂时缺数据时显示灰弧，详情标注「暂无数据」。
    - 单周期和余额使用 270° 油量仪表，左下 0%，经顶部到右下 100%
    - 剩余 >= 30% 显示绿色，10%~29% 显示橙色，< 10% 显示红色。未登录时使用对应形状的虚线。
    - 白色小圆点（1% 刻度步进） = 当前时间点的匀速建议剩余线：
@@ -33,7 +34,7 @@ QuotaDock 便携版 使用说明 (v1.1.2)
 4. 10 大平台凭证自动读取说明（无需手动填写密钥）
    - Codex：~/.codex/auth.json（或 %CODEX_HOME%\auth.json）
    - 反重力 (Antigravity)：Windows 凭据 gemini:antigravity 或 ~/.gemini 凭证，
-     云端短暂异常时自动降级本地服务并保留未过期周配额
+     云端暂不可用时读取本地额度，可用同一模型组尚未重置的缓存补足缺失周期
    - Claude：CLAUDE_CODE_OAUTH_TOKEN / Windows 凭据 Claude Code-credentials / ~/.claude/.credentials.json
    - GitHub Copilot：COPILOT_GITHUB_TOKEN / Windows 凭据 (copilot-cli / gh:github.com) / github-copilot/{apps,hosts}.json
    - DeepSeek：~/.dsh/.credentials.yaml（DeepSeek Harness 平台登录态）或 DEEPSEEK_API_KEY

@@ -402,6 +402,20 @@ void providers_fetch_codex(ProviderQuota *out, bool force) {
  *              -> http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/GetUserStatus
  * ============================================================================ */
 
+enum {
+    AGY_SHORT_MINS = 300,
+    AGY_WEEK_MINS = 7 * 24 * 60,
+    AGY_RESET_TOLERANCE_SECS = 60
+};
+
+static void keep_tightest_antigravity_window(QuotaWindow *window, const QuotaWindow *candidate) {
+    if (candidate->valid && (!window->valid || candidate->used_percent > window->used_percent ||
+        (fabs(candidate->used_percent - window->used_percent) < 1e-6 && candidate->resets_at > 0.0 &&
+         (window->resets_at <= 0.0 || candidate->resets_at < window->resets_at)))) {
+        *window = *candidate;
+    }
+}
+
 static char *extract_agy_token_from_json(const char *raw, bool allow_expired) {
     if (!raw) return NULL;
     JsonVal *doc = json_parse(raw);
@@ -686,10 +700,10 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
             int dur_mins = 0;
             if (str_icontains(combo, "week") || str_icontains(combo, "7d") ||
                 str_icontains(combo, "7-day") || str_icontains(combo, "7 day")) {
-                dur_mins = 10080;
+                dur_mins = AGY_WEEK_MINS;
             } else if (str_icontains(combo, "5h") || str_icontains(combo, "5-h") ||
                        str_icontains(combo, "5 hour") || str_icontains(combo, "five")) {
-                dur_mins = 300;
+                dur_mins = AGY_SHORT_MINS;
             }
 
             /* OpenBot untouchedRollingReset() filter */
@@ -703,12 +717,8 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force) {
             QuotaWindow w;
             set_window(&w, used_pct, dur_mins, reset_ts, NULL);
 
-            QuotaWindow *dst = (dur_mins == 300) ? &qg.primary : &qg.secondary;
-            if (!dst->valid || w.used_percent > dst->used_percent ||
-                (fabs(w.used_percent - dst->used_percent) < 1e-6 && w.resets_at > 0.0 &&
-                 (dst->resets_at <= 0.0 || w.resets_at < dst->resets_at))) {
-                *dst = w;
-            }
+            QuotaWindow *dst = (dur_mins == AGY_SHORT_MINS) ? &qg.primary : &qg.secondary;
+            keep_tightest_antigravity_window(dst, &w);
         }
 
         if (qg.primary.valid || qg.secondary.valid) {
@@ -761,6 +771,92 @@ static int cmp_hub_desc(const void *a, const void *b) {
     if (hb->mtime > ha->mtime) return 1;
     if (hb->mtime < ha->mtime) return -1;
     return 0;
+}
+
+static bool apply_antigravity_local_status(ProviderQuota *out, const JsonVal *user_status,
+                                            double requested_at) {
+    static const wchar_t *const names[] = {L"Gemini 模型", L"Claude / GPT"};
+    QuotaGroup groups[ARRAYSIZE(names)] = {0};
+    const QuotaGroup *previous[ARRAYSIZE(names)] = {0};
+    for (size_t i = 0; i < ARRAYSIZE(names); i++) {
+        wcsncpy(groups[i].name, names[i], MAX_LABEL_LEN - 1);
+        for (int j = 0; j < out->group_count && j < MAX_GROUPS; j++) {
+            if (wcscmp(out->groups[j].name, names[i]) == 0) {
+                previous[i] = &out->groups[j];
+                break;
+            }
+        }
+    }
+
+    const char *plan = json_as_str(json_get(json_get(json_get(user_status, "planStatus"),
+                                                    "planInfo"), "planName"));
+    bool weekly_only = plan && (_stricmp(plan, "Free") == 0 || _stricmp(plan, "Plus") == 0 ||
+                               _stricmp(plan, "Google AI Plus") == 0);
+    const JsonVal *models = json_get(json_get(user_status, "cascadeModelConfigData"), "clientModelConfigs");
+    for (size_t i = 0; i < json_len(models); i++) {
+        const JsonVal *model = json_at(models, i);
+        const char *label = json_as_str(json_get(model, "label"));
+        const JsonVal *info = json_get(model, "quotaInfo");
+        if (!label || !info) continue;
+
+        int group;
+        if (str_icontains(label, "gemini")) group = 0;
+        else if (str_icontains(label, "claude") || str_icontains(label, "gpt")) group = 1;
+        else continue;
+
+        const char *reset = json_as_str(json_get(info, "resetTime"));
+        double resets_at = parse_iso8601_utc(reset);
+        double remaining = 0.0;
+        /* An exhausted Proto3 bucket can omit its zero-valued remainingFraction. */
+        if (!json_as_num(json_get(info, "remainingFraction"), &remaining) && resets_at <= 0.0) continue;
+
+        double seconds_left = resets_at - requested_at;
+        const QuotaWindow *cached_week = previous[group] ? &previous[group]->secondary : NULL;
+        /* Local model quotas have a reset time and a fraction. A long reset, or one that
+           still matches the cached weekly reset, must not be displayed as five hours. */
+        bool same_week = quota_window_is_unexpired(cached_week, requested_at) && seconds_left > 0.0 &&
+                         cached_week->duration_mins == AGY_WEEK_MINS &&
+                         fabs(cached_week->resets_at - resets_at) <= AGY_RESET_TOLERANCE_SECS;
+        bool long_window = weekly_only || same_week ||
+                           seconds_left > AGY_SHORT_MINS * 60.0 + AGY_RESET_TOLERANCE_SECS;
+        int duration = long_window ? AGY_WEEK_MINS : AGY_SHORT_MINS;
+        if (long_window && seconds_left > AGY_WEEK_MINS * 60.0 + AGY_RESET_TOLERANCE_SECS) {
+            duration = 0;
+        }
+        if (!long_window && remaining >= 0.9999 && resets_at > 0.0 &&
+            fabs(seconds_left - AGY_SHORT_MINS * 60.0) <= AGY_RESET_TOLERANCE_SECS) {
+            resets_at = 0.0;
+        }
+
+        QuotaWindow window;
+        set_window(&window, 100.0 - remaining * 100.0, duration, resets_at,
+                   duration == 0 ? L"长周期" : NULL);
+        QuotaWindow *destination = long_window ? &groups[group].secondary : &groups[group].primary;
+        keep_tightest_antigravity_window(destination, &window);
+    }
+
+    int count = 0;
+    for (size_t i = 0; i < ARRAYSIZE(groups); i++) {
+        if (!groups[i].primary.valid && !groups[i].secondary.valid) continue;
+        quota_merge_cached_group_windows(&groups[i], previous[i], requested_at);
+        /* Pack only the locally observed groups. Gemini takes precedence in the dock summary. */
+        groups[count++] = groups[i];
+    }
+    if (count == 0) return false;
+
+    memcpy(out->groups, groups, (size_t)count * sizeof(QuotaGroup));
+    out->group_count = count;
+    out->primary = groups[0].primary;
+    out->secondary = groups[0].secondary;
+    if (plan && *plan) utf8_to_wide_buf(plan, out->plan_label, 64);
+    else wcsncpy(out->plan_label, L"Google AI", 63);
+    out->plan_label[63] = L'\0';
+    out->state = STATE_OK;
+    out->http_status = 200;
+    out->last_updated = time(NULL);
+    wcsncpy(out->source_hint, L"本地客户端", 63);
+    out->status_msg[0] = L'\0';
+    return true;
 }
 
 static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
@@ -872,87 +968,9 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out) {
         http_response_free(&resp);
         if (!doc) continue;
 
-        const JsonVal *us = json_get(doc, "userStatus");
-        const JsonVal *cfgs = json_get(json_get(us, "cascadeModelConfigData"), "clientModelConfigs");
-        size_t n = json_len(cfgs);
-
-        bool has_gem = false, has_3p = false;
-        double gem_min = 2.0, gem_reset = 0.0;
-        double p3_min = 2.0, p3_reset = 0.0;
-
-        for (size_t k = 0; k < n; k++) {
-            const JsonVal *m = json_at(cfgs, k);
-            const char *lbl = json_as_str(json_get(m, "label"));
-            const JsonVal *qi = json_get(m, "quotaInfo");
-            if (!lbl || !qi) continue;
-            const char *rt = json_as_str(json_get(qi, "resetTime"));
-            double rts = rt ? parse_iso8601_utc(rt) : 0.0;
-            double rf = 0.0;
-            if (!json_as_num(json_get(qi, "remainingFraction"), &rf)) {
-                /* Proto3 omits remainingFraction when 0.0 (exhausted); keep if resetTime is valid */
-                if (rts > 0.0) rf = 0.0;
-                else continue;
-            }
-            /* OpenBot untouchedRollingReset() filter for full 5h bucket */
-            if (rf >= 0.9999 && rts > 0.0 && fabs((rts - requested_at) - 300.0 * 60.0) <= 60.0) {
-                rts = 0.0;
-            }
-
-            if (str_icontains(lbl, "gemini")) {
-                if (!has_gem || rf < gem_min) { has_gem = true; gem_min = rf; gem_reset = rts; }
-            } else if (str_icontains(lbl, "claude") || str_icontains(lbl, "gpt")) {
-                if (!has_3p || rf < p3_min) { has_3p = true; p3_min = rf; p3_reset = rts; }
-            }
-        }
-        wchar_t plan_buf[64] = {0};
-        const char *plan = json_as_str(json_get(json_get(json_get(us, "planStatus"), "planInfo"), "planName"));
-        if (plan && *plan) {
-            utf8_to_wide_buf(plan, plan_buf, 64);
-        } else {
-            wcsncpy(plan_buf, L"Google AI", 63);
-            plan_buf[63] = L'\0';
-        }
+        found = apply_antigravity_local_status(out, json_get(doc, "userStatus"), requested_at);
         json_free(doc);
-
-        if (has_gem || has_3p) {
-            /* Snapshot any existing unexpired weekly windows before updating local 5h data */
-            QuotaGroup prev_groups[MAX_GROUPS];
-            int prev_gcount = out->group_count;
-            if (prev_gcount < 0) prev_gcount = 0;
-            if (prev_gcount > MAX_GROUPS) prev_gcount = MAX_GROUPS;
-            if (prev_gcount > 0) {
-                memcpy(prev_groups, out->groups, (size_t)prev_gcount * sizeof(QuotaGroup));
-            }
-            QuotaWindow prev_secondary = out->secondary;
-
-            out->group_count = 0;
-            out->primary.valid = false;
-            out->secondary.valid = false;
-            wcsncpy(out->plan_label, plan_buf, 63);
-            out->plan_label[63] = L'\0';
-            if (has_gem) {
-                QuotaGroup *g = &out->groups[out->group_count++];
-                memset(g, 0, sizeof(*g));
-                wcsncpy(g->name, L"Gemini 模型", MAX_LABEL_LEN - 1);
-                set_window(&g->primary, 100.0 - gem_min * 100.0, 300, gem_reset, L"5小时");
-                out->primary = g->primary;
-            }
-            if (has_3p) {
-                QuotaGroup *g = &out->groups[out->group_count++];
-                memset(g, 0, sizeof(*g));
-                wcsncpy(g->name, L"Claude / GPT", MAX_LABEL_LEN - 1);
-                set_window(&g->primary, 100.0 - p3_min * 100.0, 300, p3_reset, L"5小时");
-                if (!out->primary.valid) out->primary = g->primary;
-            }
-            quota_merge_cached_secondary(out, prev_groups, prev_gcount, &prev_secondary, requested_at);
-            out->state = STATE_OK;
-            out->http_status = 200;
-            out->last_updated = time(NULL);
-            wcsncpy(out->source_hint, L"本地客户端", 63);
-            out->status_msg[0] = L'\0';
-            found = true;
-            break;
-        }
+        if (found) break;
     }
     free(entries);
     return found;

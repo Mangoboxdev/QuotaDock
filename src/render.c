@@ -422,9 +422,11 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
 
         bool has_any = pq->state == STATE_OK && (pq->primary.valid || pq->secondary.valid);
         /* Copilot can have two quota pools in the same monthly window. Keep the
-           premium pool on the dial and show the other pool in the details. */
+           premium pool on the dial and show the other pool in the details.
+           Antigravity keeps both tracks when a source only supplies one period. */
         bool single = pid == PROV_COPILOT || pid == PROV_DEEPSEEK || pid == PROV_GROK ||
-                      (has_any && !(pq->primary.valid && pq->secondary.valid));
+                      (pid != PROV_ANTIGRAVITY && has_any &&
+                       !(pq->primary.valid && pq->secondary.valid));
         if (has_any) {
             if (single) {
                 const QuotaWindow *window = pq->secondary.valid ? &pq->secondary : &pq->primary;
@@ -664,11 +666,7 @@ static int count_provider_card_height_1x(const ProviderQuota *pq) {
         return h;
     }
     if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
-        for (int g = 0; g < pq->group_count; g++) {
-            h += 18; /* Group subtitle */
-            if (pq->groups[g].primary.valid)   h += 22;
-            if (pq->groups[g].secondary.valid) h += 22;
-        }
+        h += pq->group_count * (18 + 2 * 22);
     } else {
         if (pq->primary.valid)   h += 22;
         if (pq->secondary.valid) h += 22;
@@ -902,14 +900,18 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
             draw_text_aligned(g, gr->name, font_xs, sub_x, y, sub_w, 17.0f * s,
                               pal->text_secondary, StringAlignmentNear);
             y += 18.0f * s;
-            if (gr->primary.valid) {
-                draw_window_bar_row(g, pal, font_sm, font_sm_bold, &gr->primary, now_secs,
-                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                y += 22.0f * s;
-            }
-            if (gr->secondary.valid) {
-                draw_window_bar_row(g, pal, font_sm, font_sm_bold, &gr->secondary, now_secs,
-                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+            const QuotaWindow *windows[] = {&gr->primary, &gr->secondary};
+            const wchar_t *labels[] = {L"5小时", L"每周"};
+            for (size_t i = 0; i < ARRAYSIZE(windows); i++) {
+                if (windows[i]->valid) {
+                    draw_window_bar_row(g, pal, font_sm, font_sm_bold, windows[i], now_secs,
+                                        cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
+                } else {
+                    draw_text_aligned(g, labels[i], font_sm, sub_x, y, 64.0f * s, 21.0f * s,
+                                      pal->text_muted, StringAlignmentNear);
+                    draw_text_aligned(g, L"暂无数据", font_sm, sub_x + 71.0f * s, y,
+                                      sub_w - 71.0f * s, 21.0f * s, pal->text_muted, StringAlignmentNear);
+                }
                 y += 22.0f * s;
             }
         }

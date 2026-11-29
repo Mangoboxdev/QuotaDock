@@ -147,7 +147,7 @@ int main(void) {
         DeleteFileW(ini);
     }
 
-    /* 7. Preserve unexpired weekly quota across local-daemon fallback; drop expired ones */
+    /* 7. Fill partial Antigravity windows only from the same group before its reset. */
     {
         double now = 1795872600.0;
         QuotaGroup prev_groups[2];
@@ -159,6 +159,9 @@ int main(void) {
         prev_groups[0].secondary.duration_mins = 10080;
         prev_groups[0].secondary.resets_at = now + 4 * 86400.0;
         wcsncpy(prev_groups[0].secondary.label, L"每周", MAX_LABEL_LEN - 1);
+        prev_groups[0].primary.valid = true;
+        prev_groups[0].primary.remaining_percent = 82;
+        prev_groups[0].primary.resets_at = now + 3600.0;
 
         wcsncpy(prev_groups[1].name, L"Claude / GPT", MAX_LABEL_LEN - 1);
         prev_groups[1].secondary.valid = true;
@@ -167,21 +170,27 @@ int main(void) {
         prev_groups[1].secondary.duration_mins = 10080;
         prev_groups[1].secondary.resets_at = now - 60.0; /* already expired */
         wcsncpy(prev_groups[1].secondary.label, L"每周", MAX_LABEL_LEN - 1);
+        prev_groups[1].primary.valid = true; /* no usable reset */
 
-        ProviderQuota dst;
-        memset(&dst, 0, sizeof(dst));
-        dst.group_count = 2;
-        wcsncpy(dst.groups[0].name, L"Gemini 模型", MAX_LABEL_LEN - 1);
-        dst.groups[0].primary.valid = true;
-        dst.groups[0].primary.remaining_percent = 73;
-        wcsncpy(dst.groups[1].name, L"Claude / GPT", MAX_LABEL_LEN - 1);
-        dst.groups[1].primary.valid = true;
-        dst.groups[1].primary.remaining_percent = 100;
+        QuotaGroup gemini = {0};
+        wcsncpy(gemini.name, L"Gemini 模型", MAX_LABEL_LEN - 1);
+        gemini.primary.valid = true;
+        gemini.primary.remaining_percent = 73;
+        quota_merge_cached_group_windows(&gemini, &prev_groups[0], now);
+        CHECK(gemini.primary.remaining_percent == 73);
+        CHECK(gemini.secondary.valid && gemini.secondary.remaining_percent == 28);
 
-        quota_merge_cached_secondary(&dst, prev_groups, 2, &prev_groups[0].secondary, now);
-        CHECK(dst.groups[0].secondary.valid && dst.groups[0].secondary.remaining_percent == 28);
-        CHECK(!dst.groups[1].secondary.valid); /* expired weekly must not be kept */
-        CHECK(dst.secondary.valid && dst.secondary.remaining_percent == 28);
+        gemini.primary.valid = false;
+        gemini.secondary.remaining_percent = 13;
+        quota_merge_cached_group_windows(&gemini, &prev_groups[0], now);
+        CHECK(gemini.primary.valid && gemini.primary.remaining_percent == 82);
+        CHECK(gemini.secondary.remaining_percent == 13);
+
+        QuotaGroup claude = {0};
+        wcsncpy(claude.name, L"Claude / GPT", MAX_LABEL_LEN - 1);
+        quota_merge_cached_group_windows(&claude, &prev_groups[0], now);
+        quota_merge_cached_group_windows(&claude, &prev_groups[1], now);
+        CHECK(!claude.primary.valid && !claude.secondary.valid);
     }
 
     /* 8. Dynamic shown-providers filtering with hide_unauth and non-empty fallback */
