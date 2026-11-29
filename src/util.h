@@ -48,6 +48,9 @@ void     format_reset_countdown(double resets_at, double now_secs, wchar_t *out,
 /* Format short clock time HH:MM for "上次更新" */
 void     format_clock_hm(time_t t, wchar_t *out, size_t cap);
 
+/* Format whole wallet units for a narrow dial. Returns an empty string if it cannot fit. */
+void     format_balance_integer(double balance, wchar_t *out, size_t cap);
+
 /* Case-insensitive substring check (ASCII) */
 bool     str_icontains(const char *haystack, const char *needle);
 

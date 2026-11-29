@@ -16,7 +16,7 @@
 
 #define APP_NAME_W        L"QuotaDock"
 #define APP_TITLE_W       L"QuotaDock - 订阅配额浮窗"
-#define APP_VERSION_W     L"1.1.1"
+#define APP_VERSION_W     L"1.1.2"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160
@@ -86,6 +86,7 @@ typedef struct {
 
     /* Optional wallet-balance mode (used by DeepSeek Harness / DeepSeek API) */
     bool          is_balance_mode;
+    wchar_t       balance_dial[32];    /* Primary currency as whole units, e.g. "28" */
     wchar_t       balance_primary[64]; /* e.g. "¥12.50" or "$5.00" */
     wchar_t       balance_detail[96];  /* e.g. "充值 ¥10.00 · 赠送 ¥2.50" */
 

@@ -1661,6 +1661,7 @@ static void apply_deepseek_balance(ProviderQuota *out,
     out->is_balance_mode = true;
     out->primary.valid = false;
     out->group_count = 0;
+    format_balance_integer(primary_tot, out->balance_dial, ARRAYSIZE(out->balance_dial));
 
     if (has_cny && has_usd && cny_tot > 0.0001 && usd_tot > 0.0001) {
         _snwprintf(out->balance_primary, 64, L"\u00A5%.2f  /  $%.2f", cny_tot, usd_tot);
@@ -1680,7 +1681,7 @@ static void apply_deepseek_balance(ProviderQuota *out,
     }
     out->balance_detail[95] = L'\0';
 
-    /* Health gauge on bottom arc (no pace dot): >= ¥6 / >= $1.50 green, ¥2..¥6 orange, < ¥2 red */
+    /* Wallet dial fill and color come from the primary currency balance. */
     double ref_full = use_cny ? 20.0 : 5.0;
     double health_pct = (primary_tot <= 0.0) ? 0.0 : (primary_tot / ref_full) * 100.0;
     if (health_pct > 100.0) health_pct = 100.0;

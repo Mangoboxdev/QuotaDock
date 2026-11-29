@@ -420,6 +420,16 @@ void format_clock_hm(time_t t, wchar_t *out, size_t cap) {
     out[cap - 1] = L'\0';
 }
 
+void format_balance_integer(double balance, wchar_t *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = L'\0';
+    if (!isfinite(balance)) return;
+
+    double whole = trunc(balance);
+    int n = _snwprintf(out, cap, L"%.0f", whole == 0.0 ? 0.0 : whole);
+    if (n < 0 || (size_t)n >= cap) out[0] = L'\0';
+}
+
 bool str_icontains(const char *haystack, const char *needle) {
     if (!haystack || !needle || !*needle) return false;
     size_t nlen = strlen(needle);

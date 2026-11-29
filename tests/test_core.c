@@ -254,6 +254,25 @@ int main(void) {
         CHECK(card.refresh_btn_rect.top > 0 && card.refresh_btn_rect.bottom < card.height);
     }
 
-    printf("ALL 9 UNIT TEST GROUPS PASSED\n");
+    /* 10. The dial truncates rather than rounding the wallet amount. */
+    {
+        wchar_t amount[32];
+        format_balance_integer(28.60, amount, 32);
+        CHECK(wcscmp(amount, L"28") == 0);
+        format_balance_integer(0.99, amount, 32);
+        CHECK(wcscmp(amount, L"0") == 0);
+        format_balance_integer(-0.99, amount, 32);
+        CHECK(wcscmp(amount, L"0") == 0);
+        format_balance_integer(999.99, amount, 32);
+        CHECK(wcscmp(amount, L"999") == 0);
+        format_balance_integer(1500.0, amount, 32);
+        CHECK(wcscmp(amount, L"1500") == 0);
+        format_balance_integer(NAN, amount, 32);
+        CHECK(amount[0] == L'\0');
+        format_balance_integer(123.4, amount, 3);
+        CHECK(amount[0] == L'\0');
+    }
+
+    printf("ALL 10 UNIT TEST GROUPS PASSED\n");
     return 0;
 }
