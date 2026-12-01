@@ -15,9 +15,9 @@ void providers_fetch_opencode(ProviderQuota *out, bool force);
 void providers_fetch_kimi(ProviderQuota *out, bool force);
 void providers_fetch_minimax(ProviderQuota *out, bool force);
 void providers_fetch_all(QuotaSnapshot *snap, bool force);
-/* Optional callback receives usable results on provider threads before the full refresh finishes. */
+/* Optional callback runs on provider threads as each selected result arrives. */
 typedef void (*ProviderReadyFn)(ProviderId id, const ProviderQuota *quota);
-void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile LONG *cancel_flag,
-                                     ProviderReadyFn on_ready);
+void providers_fetch_cancellable(QuotaSnapshot *snap, const bool selected[PROV_COUNT], bool force,
+                                 volatile LONG *cancel_flag, ProviderReadyFn on_ready);
 
 #endif /* PROVIDERS_H */

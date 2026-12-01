@@ -1,5 +1,8 @@
+#include <winsock2.h>
+#include <winhttp.h>
 #include "../src/quota.h"
 #include "../src/config.h"
+#include "../src/http_win.h"
 #include "../src/json_min.h"
 #include "../src/util.h"
 #include "../src/svg_path.h"
@@ -16,6 +19,40 @@
         return 1; \
     } \
 } while (0)
+
+static int test_http_deadline(void) {
+    WSADATA ws;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &ws) == 0);
+    SOCKET listener = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    if (listener == INVALID_SOCKET) {
+        WSACleanup();
+        CHECK(listener != INVALID_SOCKET);
+    }
+    struct sockaddr_in addr = {.sin_family = AF_INET};
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int addr_len = sizeof(addr);
+    bool listening = bind(listener, (const struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+                     listen(listener, 1) == 0 &&
+                     getsockname(listener, (struct sockaddr *)&addr, &addr_len) == 0;
+    if (!listening) {
+        closesocket(listener);
+        WSACleanup();
+        CHECK(listening);
+    }
+
+    /* The loopback socket accepts connections in the backlog and sends no response. */
+    ULONGLONG start = GetTickCount64();
+    HttpRequest req = {.method = L"GET", .host = L"127.0.0.1", .port = ntohs(addr.sin_port),
+                       .path = L"/", .bypass_proxy = true, .timeout_ms = 5000, .deadline_tick = start + 350};
+    HttpResponse resp;
+    bool ok = http_win_send(&req, &resp);
+    ULONGLONG elapsed = GetTickCount64() - start;
+    http_response_free(&resp);
+    closesocket(listener);
+    WSACleanup();
+    CHECK(!ok && resp.win_error == ERROR_WINHTTP_TIMEOUT && elapsed < 2000);
+    return 0;
+}
 
 static time_t january_local(int day, int hour, int minute) {
     struct tm date = {
@@ -580,6 +617,7 @@ int main(void) {
     CHECK(test_deepseek_budget_ini() == 0);
     CHECK(test_autostart_registration() == 0);
     CHECK(test_ui_language() == 0);
-    printf("ALL 15 UNIT TEST GROUPS PASSED\n");
+    CHECK(test_http_deadline() == 0);
+    printf("ALL 16 UNIT TEST GROUPS PASSED\n");
     return 0;
 }

@@ -9,6 +9,9 @@
 #include <ctype.h>
 #include <math.h>
 
+enum { PROVIDER_REFRESH_TIMEOUT_MS = 4000, HTTP_RETRY_DELAY_MS = 350 };
+static _Thread_local ULONGLONG provider_deadline;
+
 static int clamp_remaining(double used_percent) {
     if (!isfinite(used_percent)) return 0;
     if (used_percent < 0.0) used_percent = 0.0;
@@ -167,20 +170,26 @@ static void set_window(QuotaWindow *w, double used_pct, int duration_mins, doubl
     }
 }
 
-/* Retry only transient network/TLS failures and 408/5xx responses; never retry 401/403/429. */
+static bool send_provider_request(const HttpRequest *req, HttpResponse *resp) {
+    HttpRequest request = *req;
+    request.deadline_tick = provider_deadline;
+    return http_win_send(&request, resp);
+}
+
+/* Retry transient failures while there is time for another attempt. */
 static bool http_win_send_retry(const HttpRequest *req, HttpResponse *resp, int max_attempts) {
     if (max_attempts < 1) max_attempts = 1;
     for (int attempt = 0; attempt < max_attempts; attempt++) {
-        if (attempt > 0) Sleep(350);
-        bool ok = http_win_send(req, resp);
+        bool ok = send_provider_request(req, resp);
         bool transient_http = ok && (resp->status_code == 408 ||
                                      (resp->status_code >= 500 && resp->status_code < 600));
         if (ok && !transient_http) return true;
-        if (attempt + 1 < max_attempts) {
-            http_response_free(resp);
-        } else {
+        if (attempt + 1 == max_attempts ||
+            (provider_deadline && GetTickCount64() + 2 * HTTP_RETRY_DELAY_MS >= provider_deadline)) {
             return ok;
         }
+        http_response_free(resp);
+        Sleep(HTTP_RETRY_DELAY_MS);
     }
     return false;
 }
@@ -919,7 +928,7 @@ static JsonVal *fetch_antigravity_local_rpc(const wchar_t *path, const wchar_t *
             .path = path, .headers = headers, .body = body, .body_len = sizeof(body) - 1, .timeout_ms = 3000
         };
         HttpResponse response = {0};
-        bool ok = http_win_send(&request, &response);
+        bool ok = send_provider_request(&request, &response);
         if (denied && ok && (response.status_code == 401 || response.status_code == 403)) *denied = true;
         JsonVal *document = ok && response.status_code == 200 && response.body ? json_parse(response.body) : NULL;
         http_response_free(&response);
@@ -2286,6 +2295,7 @@ void providers_fetch_grok(ProviderQuota *out, bool force, volatile LONG *cancel_
     }
 
     ULONGLONG deadline = GetTickCount64() + 9000ULL;
+    if (provider_deadline && provider_deadline < deadline) deadline = provider_deadline;
     size_t lcap = 65536, llen = 0;
     char *lbuf = (char *)malloc(lcap);
     JsonVal *billing_reply = NULL;
@@ -2608,7 +2618,7 @@ void providers_fetch_cursor(ProviderQuota *out, bool force) {
         req_p.path = p_plan;
         req_p.timeout_ms = 6000;
         HttpResponse resp_p;
-        if (http_win_send(&req_p, &resp_p)) {
+        if (send_provider_request(&req_p, &resp_p)) {
             if (resp_p.status_code >= 200 && resp_p.status_code < 300 && resp_p.body) {
                 JsonVal *jp = json_parse(resp_p.body);
                 if (jp) {
@@ -3408,6 +3418,7 @@ static DWORD WINAPI provider_job_proc(LPVOID param) {
     if (!job || !job->pq) return 0;
     if (job->cancel_flag && InterlockedCompareExchange(job->cancel_flag, 0, 0) != 0) return 0;
 
+    provider_deadline = GetTickCount64() + PROVIDER_REFRESH_TIMEOUT_MS;
     switch (job->id) {
         case PROV_CODEX:       providers_fetch_codex(job->pq, job->force); break;
         case PROV_ANTIGRAVITY: providers_fetch_antigravity(job->pq, job->force); break;
@@ -3421,24 +3432,24 @@ static DWORD WINAPI provider_job_proc(LPVOID param) {
         case PROV_MINIMAX:     providers_fetch_minimax(job->pq, job->force); break;
         default: break;
     }
-    if (job->on_ready && job->pq->state == STATE_OK &&
+    provider_deadline = 0;
+    if (job->on_ready &&
         (!job->cancel_flag || InterlockedCompareExchange(job->cancel_flag, 0, 0) == 0)) {
         job->on_ready(job->id, job->pq);
     }
     return 0;
 }
 
-void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile LONG *cancel_flag,
-                                     ProviderReadyFn on_ready) {
+void providers_fetch_cancellable(QuotaSnapshot *snap, const bool selected[PROV_COUNT], bool force,
+                                 volatile LONG *cancel_flag, ProviderReadyFn on_ready) {
     if (!snap) return;
-    time_t prev_ts[PROV_COUNT];
-    for (int i = 0; i < PROV_COUNT; i++) prev_ts[i] = snap->providers[i].last_updated;
 
     ProviderJob jobs[PROV_COUNT];
     HANDLE threads[PROV_COUNT];
     DWORD tcount = 0;
 
     for (int i = 0; i < PROV_COUNT; i++) {
+        if (selected && !selected[i]) continue;
         jobs[i].pq = &snap->providers[i];
         jobs[i].id = (ProviderId)i;
         jobs[i].force = force;
@@ -3457,18 +3468,14 @@ void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile L
         for (DWORD i = 0; i < tcount; i++) CloseHandle(threads[i]);
     }
 
-    bool any_fresh = false;
     for (int i = 0; i < PROV_COUNT; i++) {
-        if (snap->providers[i].state == STATE_OK && snap->providers[i].last_updated > prev_ts[i]) {
-            any_fresh = true;
-            break;
+        const ProviderQuota *quota = &snap->providers[i];
+        if (quota->state == STATE_OK && quota->last_updated > snap->last_refresh_all) {
+            snap->last_refresh_all = quota->last_updated;
         }
-    }
-    if (any_fresh) {
-        snap->last_refresh_all = time(NULL);
     }
 }
 
 void providers_fetch_all(QuotaSnapshot *snap, bool force) {
-    providers_fetch_all_cancellable(snap, force, NULL, NULL);
+    providers_fetch_cancellable(snap, NULL, force, NULL, NULL);
 }

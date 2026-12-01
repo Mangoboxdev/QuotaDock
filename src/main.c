@@ -128,6 +128,7 @@ typedef struct {
     volatile LONG    fetch_running;
     volatile LONG    exiting;
     HANDLE           fetch_thread;
+    bool             refresh_when_idle;
     bool             owns_hicon;
     bool             dock_hidden;
     bool             isolated_mode;
@@ -256,6 +257,7 @@ static void tray_remove(void) {
 
 typedef struct {
     bool force;
+    bool selected[PROV_COUNT];
 } FetchTaskArgs;
 
 /* Called with g_app.cs held. */
@@ -265,17 +267,19 @@ static void post_quota_ready(void) {
     }
 }
 
-static void publish_startup_quota(ProviderId id, const ProviderQuota *quota) {
+static void publish_provider_quota(ProviderId id, const ProviderQuota *quota) {
     EnterCriticalSection(&g_app.cs);
     g_app.snap.providers[id] = *quota;
+    if (quota->state == STATE_OK && quota->last_updated > g_app.snap.last_refresh_all) {
+        g_app.snap.last_refresh_all = quota->last_updated;
+    }
     post_quota_ready();
     LeaveCriticalSection(&g_app.cs);
 }
 
 static DWORD WINAPI fetch_worker_proc(LPVOID param) {
-    FetchTaskArgs *args = (FetchTaskArgs *)param;
-    bool force = args ? args->force : false;
-    free(args);
+    FetchTaskArgs task = *(FetchTaskArgs *)param;
+    free(param);
 
     if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
         InterlockedExchange(&g_app.fetch_running, 0);
@@ -287,8 +291,7 @@ static DWORD WINAPI fetch_worker_proc(LPVOID param) {
     local_copy = g_app.snap;
     LeaveCriticalSection(&g_app.cs);
 
-    ProviderReadyFn on_ready = local_copy.last_refresh_all == 0 ? publish_startup_quota : NULL;
-    providers_fetch_all_cancellable(&local_copy, force, &g_app.exiting, on_ready);
+    providers_fetch_cancellable(&local_copy, task.selected, task.force, &g_app.exiting, publish_provider_quota);
 
     if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
         InterlockedExchange(&g_app.fetch_running, 0);
@@ -307,6 +310,7 @@ static DWORD WINAPI fetch_worker_proc(LPVOID param) {
 static void trigger_async_fetch(bool force) {
     if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) return;
     if (InterlockedCompareExchange(&g_app.fetch_running, 1, 0) != 0) return;
+    g_app.refresh_when_idle = false;
 
     if (g_app.fetch_thread) {
         CloseHandle(g_app.fetch_thread);
@@ -326,6 +330,7 @@ static void trigger_async_fetch(bool force) {
         return;
     }
     args->force = force;
+    memcpy(args->selected, g_app.cfg.visible, sizeof(args->selected));
     HANDLE th = CreateThread(NULL, 0, fetch_worker_proc, args, 0, NULL);
     if (th) {
         g_app.fetch_thread = th;
@@ -1458,6 +1463,10 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
                 if (!g_app.cfg.visible[idx] || cnt > 1) {
                     g_app.cfg.visible[idx] = !g_app.cfg.visible[idx];
                     need_save = need_relayout = true;
+                    if (g_app.cfg.visible[idx]) {
+                        g_app.refresh_when_idle = true;
+                        trigger_async_fetch(false);
+                    }
                 }
             }
             break;
@@ -1671,6 +1680,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (g_app.card_visible) repaint_card();
             }
             tray_add_or_update(false);
+            if (!snap_now.is_refreshing && g_app.refresh_when_idle) trigger_async_fetch(false);
             return 0;
         }
 

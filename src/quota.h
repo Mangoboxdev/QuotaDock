@@ -17,7 +17,7 @@
 #include "language.h"
 
 #define APP_NAME_W        L"QuotaDock"
-#define APP_VERSION_W     L"1.1.5"
+#define APP_VERSION_W     L"1.1.6"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160

@@ -9,7 +9,7 @@ HDRS = $(wildcard src/*.h)
 OBJS = $(SRCS:src/%.c=build/%.o) build/app_res.o
 TARGET = build/QuotaDock.exe
 TEST_TARGET = build/tests/test_core.exe
-TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o build/deepseek_budget.o build/language.o
+TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o build/deepseek_budget.o build/language.o build/http_win.o
 AGY_TEST_TARGET = build/tests/test_antigravity.exe
 AGY_TEST_OBJS = build/providers.o build/http_win.o build/json_min.o build/util.o build/deepseek_budget.o build/language.o
 AGY_TEST_WRAPS = -Wl,--wrap=http_win_send,--wrap=credman_read_utf8,--wrap=get_user_home_w,--wrap=now_unix_secs
@@ -49,7 +49,7 @@ $(TARGET): $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
 
 $(TEST_TARGET): tests/test_core.c $(TEST_OBJS) | build/tests
-	$(CC) $(CFLAGS) $^ $(LIBS) -o $@
+	$(CC) $(CFLAGS) $^ $(LIBS) -lws2_32 -o $@
 
 $(AGY_TEST_TARGET): tests/test_antigravity.c $(AGY_TEST_OBJS) | build/tests
 	$(CC) $(CFLAGS) $^ $(AGY_TEST_WRAPS) $(LIBS) -o $@

@@ -25,6 +25,7 @@ typedef struct {
     const char    *body;          /* Optional POST body (UTF-8) */
     size_t         body_len;
     int            timeout_ms;    /* e.g. 10000 */
+    ULONGLONG      deadline_tick; /* Absolute GetTickCount64 deadline, or zero for default timeouts. */
 } HttpRequest;
 
 bool http_win_send(const HttpRequest *req, HttpResponse *resp);
