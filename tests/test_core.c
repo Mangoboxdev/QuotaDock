@@ -153,6 +153,7 @@ static int test_deepseek_budget_ini(void) {
     AppConfig cfg;
     config_load(&cfg);
     CHECK(cfg.pos_x == -1260 && cfg.deepseek_budget.mode == DEEPSEEK_BUDGET_DAILY);
+    CHECK(cfg.language == UI_LANGUAGE_CHINESE);
     CHECK(cfg.deepseek_budget.limits[DEEPSEEK_CNY][0] == 250);
     cfg.deepseek_budget.mode = DEEPSEEK_BUDGET_WEEKLY;
     cfg.deepseek_budget.limits[DEEPSEEK_CNY][1] = 1234;
@@ -190,6 +191,90 @@ static int test_deepseek_budget_ini(void) {
     ledger = (DeepSeekBudgetLedger){0};
     CHECK(memcmp(&ledger, &restored, sizeof(ledger)) == 0);
     CHECK(DeleteFileW(ini));
+    return 0;
+}
+
+static int check_autostart_paths(void) {
+    const wchar_t run[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const wchar_t approval[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    CHECK(config_autostart_state() == AUTOSTART_OFF);
+    CHECK(config_set_autostart(true) && config_is_autostart_enabled());
+
+    wchar_t command[261];
+    DWORD bytes = sizeof(command);
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, run, L"QuotaDock", RRF_RT_REG_SZ,
+                       NULL, command, &bytes) == ERROR_SUCCESS);
+    CHECK(wcsstr(command, L"\" --autostart") != NULL);
+    const wchar_t missing[] = L"\"C:\\QuotaDock_Missing_Test_Path\\QuotaDock.exe\"";
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, run, L"QuotaDock", REG_SZ, missing,
+                         sizeof(missing)) == ERROR_SUCCESS);
+    CHECK(!config_is_autostart_enabled());
+    config_sync_autostart_path();
+    CHECK(config_is_autostart_enabled());
+
+    BYTE disabled[12] = {3};
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, approval, L"QuotaDock", REG_BINARY,
+                         disabled, sizeof(disabled)) == ERROR_SUCCESS);
+    CHECK(config_autostart_state() == AUTOSTART_WINDOWS_DISABLED);
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, run, L"QuotaDock", REG_SZ, missing,
+                         sizeof(missing)) == ERROR_SUCCESS);
+    config_sync_autostart_path();
+    bytes = sizeof(command);
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, run, L"QuotaDock", RRF_RT_REG_SZ,
+                       NULL, command, &bytes) == ERROR_SUCCESS && wcscmp(command, missing) == 0);
+    disabled[0] = 2;
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, approval, L"QuotaDock", REG_BINARY,
+                         disabled, sizeof(disabled)) == ERROR_SUCCESS);
+    CHECK(config_autostart_state() == AUTOSTART_OFF);
+
+    wchar_t other[261], system_dir[MAX_PATH];
+    CHECK(GetSystemDirectoryW(system_dir, ARRAYSIZE(system_dir)) != 0);
+    int len = _snwprintf(other, ARRAYSIZE(other), L"\"%ls\\cmd.exe\"", system_dir);
+    CHECK(len > 0 && (size_t)len < ARRAYSIZE(other));
+    CHECK(RegSetKeyValueW(HKEY_CURRENT_USER, run, L"QuotaDock", REG_SZ, other,
+                         (DWORD)((len + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+    config_sync_autostart_path();
+    bytes = sizeof(command);
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, run, L"QuotaDock", RRF_RT_REG_SZ,
+                       NULL, command, &bytes) == ERROR_SUCCESS && wcscmp(command, other) == 0);
+    CHECK(config_set_autostart(false) && config_autostart_state() == AUTOSTART_OFF);
+    CHECK(config_set_autostart(false));
+    return 0;
+}
+
+static int test_autostart_registration(void) {
+    wchar_t fixture[80];
+    _snwprintf(fixture, ARRAYSIZE(fixture), L"Software\\QuotaDockTest_%lu", GetCurrentProcessId());
+    HKEY root = NULL;
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, fixture, 0, NULL, REG_OPTION_NON_VOLATILE,
+                         KEY_ALL_ACCESS, NULL, &root, NULL) == ERROR_SUCCESS);
+    LONG override_result = RegOverridePredefKey(HKEY_CURRENT_USER, root);
+    int result = 1;
+    if (override_result == ERROR_SUCCESS) {
+        result = check_autostart_paths();
+        RegOverridePredefKey(HKEY_CURRENT_USER, NULL);
+    }
+    RegCloseKey(root);
+    RegDeleteTreeW(HKEY_CURRENT_USER, fixture);
+    CHECK(override_result == ERROR_SUCCESS);
+    CHECK(result == 0);
+    return 0;
+}
+
+static int test_ui_language(void) {
+    wchar_t buffer[100];
+    ui_set_language(UI_LANGUAGE_ENGLISH);
+    CHECK(wcscmp(provider_card_title(PROV_ANTIGRAVITY), L"Antigravity") == 0);
+    CHECK(wcscmp(provider_menu_label(PROV_ANTIGRAVITY), L"Antigravity") == 0);
+    CHECK(wcscmp(ui_provider_text(L"Gemini 模型", buffer, ARRAYSIZE(buffer)), L"Gemini models") == 0);
+    CHECK(wcscmp(ui_provider_text(L"接口返回 HTTP 403", buffer, ARRAYSIZE(buffer)), L"Request returned HTTP 403") == 0);
+    CHECK(wcscmp(ui_provider_text(L"3小时", buffer, ARRAYSIZE(buffer)), L"3 h") == 0);
+    CHECK(wcscmp(ui_provider_text(L"Pro · 不限量", buffer, ARRAYSIZE(buffer)), L"Pro · Unlimited") == 0);
+    format_reset_countdown(1000.0 + 3 * 3600 + 25 * 60, 1000.0, buffer, ARRAYSIZE(buffer));
+    CHECK(wcscmp(buffer, L"3h 25m") == 0);
+    ui_set_language(UI_LANGUAGE_CHINESE);
+    CHECK(wcscmp(provider_card_title(PROV_ANTIGRAVITY), L"Antigravity") == 0);
+    CHECK(wcscmp(ui_provider_text(L"每周", buffer, ARRAYSIZE(buffer)), L"每周") == 0);
     return 0;
 }
 
@@ -302,6 +387,7 @@ int main(void) {
         saved.hide_unauth = false;
         saved.edge_hide_ms = 3500;
         saved.card_hide_ms = 1200;
+        saved.language = UI_LANGUAGE_ENGLISH;
         config_save(&saved);
 
         config_load(NULL);
@@ -309,6 +395,7 @@ int main(void) {
         CHECK(loaded.pos_x == -1280);
         CHECK(loaded.pos_y == -240);
         CHECK(loaded.horizontal == true);
+        CHECK(loaded.language == UI_LANGUAGE_ENGLISH);
         CHECK(loaded.visible[PROV_CLAUDE] == false);
         CHECK(loaded.visible[PROV_COPILOT] == true);
         CHECK(loaded.visible[PROV_DEEPSEEK] == true);
@@ -466,6 +553,8 @@ int main(void) {
     CHECK(test_deepseek_budget_pacing() == 0);
     CHECK(test_deepseek_budget_rollovers() == 0);
     CHECK(test_deepseek_budget_ini() == 0);
-    printf("ALL 13 UNIT TEST GROUPS PASSED\n");
+    CHECK(test_autostart_registration() == 0);
+    CHECK(test_ui_language() == 0);
+    printf("ALL 15 UNIT TEST GROUPS PASSED\n");
     return 0;
 }

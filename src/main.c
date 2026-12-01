@@ -68,7 +68,9 @@ enum {
     CMD_BUDGET_WEEKLY,
     CMD_BUDGET_LIMIT_FIRST,
     CMD_BUDGET_LIMIT_LAST = CMD_BUDGET_LIMIT_FIRST +
-        DEEPSEEK_CURRENCY_COUNT * DEEPSEEK_BUDGET_PERIOD_COUNT - 1
+        DEEPSEEK_CURRENCY_COUNT * DEEPSEEK_BUDGET_PERIOD_COUNT - 1,
+    CMD_LANGUAGE_CHINESE,
+    CMD_LANGUAGE_ENGLISH
 };
 
 typedef struct {
@@ -205,7 +207,7 @@ static void build_tray_tooltip(wchar_t *out, size_t cap) {
         } else if (pq->state == STATE_LOADING) {
             _snwprintf(item, 48, L"%ls ...", sname);
         } else if (pq->state == STATE_ERROR) {
-            _snwprintf(item, 48, L"%ls 异常", sname);
+            _snwprintf(item, 48, ui_text(L"%ls 异常", L"%ls error"), sname);
         } else {
             continue;
         }
@@ -890,13 +892,13 @@ static LRESULT CALLBACK input_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 
 static void format_secs_short(int ms, wchar_t *out, size_t cap) {
     if (ms <= 0) {
-        wcsncpy(out, L"关闭", cap - 1);
+        wcsncpy(out, ui_text(L"关闭", L"Off"), cap - 1);
     } else if (ms % 1000 == 0) {
-        _snwprintf(out, cap, L"%d 秒", ms / 1000);
+        _snwprintf(out, cap, ui_text(L"%d 秒", L"%d s"), ms / 1000);
     } else if (ms % 100 == 0) {
-        _snwprintf(out, cap, L"%.1f 秒", (double)ms / 1000.0);
+        _snwprintf(out, cap, ui_text(L"%.1f 秒", L"%.1f s"), (double)ms / 1000.0);
     } else {
-        _snwprintf(out, cap, L"%.2f 秒", (double)ms / 1000.0);
+        _snwprintf(out, cap, ui_text(L"%.2f 秒", L"%.2f s"), (double)ms / 1000.0);
     }
     out[cap - 1] = L'\0';
 }
@@ -986,10 +988,10 @@ static bool show_numeric_dialog(const wchar_t *title, const wchar_t *prompt,
     int btn_w = (int)lroundf(76.0f * s);
     int btn_h = (int)lroundf(28.0f * s);
     int btn_y = ch - pad - btn_h;
-    HWND hCancel = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+    HWND hCancel = CreateWindowExW(0, L"BUTTON", ui_text(L"取消", L"Cancel"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                                    cw - pad - btn_w, btn_y, btn_w, btn_h,
                                    dlg, (HMENU)IDCANCEL, g_app.hinst, NULL);
-    HWND hOk = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+    HWND hOk = CreateWindowExW(0, L"BUTTON", ui_text(L"确定", L"OK"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
                                cw - pad - btn_w * 2 - (int)lroundf(10.0f * s), btn_y, btn_w, btn_h,
                                dlg, (HMENU)IDOK, g_app.hinst, NULL);
 
@@ -1049,15 +1051,24 @@ static bool show_custom_seconds_dialog(const wchar_t *title, const wchar_t *prom
                                        bool allow_zero, double *out_secs) {
     wchar_t error[160];
     _snwprintf(error, ARRAYSIZE(error), allow_zero
-               ? L"请输入 0（关闭）或 %.1f ~ %.0f 之间的秒数。"
-               : L"请输入 %.1f ~ %.0f 之间的秒数。", min_secs, max_secs);
+               ? ui_text(L"请输入 0（关闭）或 %.1f ~ %.0f 之间的秒数。", L"Enter 0 for Off, or a value from %.1f to %.0f seconds.")
+               : ui_text(L"请输入 %.1f ~ %.0f 之间的秒数。", L"Enter a value from %.1f to %.0f seconds."), min_secs, max_secs);
     error[ARRAYSIZE(error) - 1] = L'\0';
     return show_numeric_dialog(title, prompt, cur_secs, min_secs, max_secs,
                                allow_zero, error, out_secs);
 }
 
-static const wchar_t *const budget_period_names[DEEPSEEK_BUDGET_PERIOD_COUNT] = {L"日预算", L"周预算"};
-static const wchar_t *const budget_currency_names[DEEPSEEK_CURRENCY_COUNT] = {L"人民币", L"美元"};
+static const wchar_t *budget_period_name(unsigned period) {
+    return period == 0 ? ui_text(L"日预算", L"Daily budget") : ui_text(L"周预算", L"Weekly budget");
+}
+
+static const wchar_t *budget_currency_name(unsigned currency) {
+    return currency == DEEPSEEK_CNY ? ui_text(L"人民币", L"CNY") : ui_text(L"美元", L"USD");
+}
+
+static const wchar_t *app_window_title(void) {
+    return ui_text(L"QuotaDock - 订阅配额浮窗", L"QuotaDock - Subscription quotas");
+}
 
 static bool edit_deepseek_budget(UINT cmd) {
     unsigned index = cmd - CMD_BUDGET_LIMIT_FIRST;
@@ -1065,12 +1076,14 @@ static bool edit_deepseek_budget(UINT cmd) {
     unsigned period = index % DEEPSEEK_BUDGET_PERIOD_COUNT;
     int *limit = &g_app.cfg.deepseek_budget.limits[currency][period];
     wchar_t title[64], prompt[128];
-    _snwprintf(title, ARRAYSIZE(title), L"DeepSeek %ls%ls", budget_currency_names[currency],
-               budget_period_names[period]);
-    _snwprintf(prompt, ARRAYSIZE(prompt), L"输入预算金额（%ls，精确到分）。", budget_currency_names[currency]);
+    _snwprintf(title, ARRAYSIZE(title), ui_text(L"DeepSeek %ls%ls", L"DeepSeek %ls %ls"),
+               budget_currency_name(currency), budget_period_name(period));
+    _snwprintf(prompt, ARRAYSIZE(prompt),
+               ui_text(L"输入预算金额（%ls，精确到分）。", L"Enter a budget in %ls, to the nearest cent."),
+               budget_currency_name(currency));
     double value = *limit < 0 ? 0.0 : *limit / 100.0;
     if (!show_numeric_dialog(title, prompt, value, 0.0, DEEPSEEK_BUDGET_LIMIT_MAX / 100.0,
-                             false, L"请输入 0 到 1000000 之间的金额。", &value)) return false;
+                             false, ui_text(L"请输入 0 到 1000000 之间的金额。", L"Enter an amount from 0 to 1000000."), &value)) return false;
     *limit = (int)lround(value * 100.0);
     return true;
 }
@@ -1079,11 +1092,11 @@ static void append_deepseek_budget_menu(HMENU menu) {
     HMENU budget = CreatePopupMenu();
     const DeepSeekBudgetSettings *settings = &g_app.cfg.deepseek_budget;
     AppendMenuW(budget, MF_STRING | (settings->mode == DEEPSEEK_BUDGET_OFF ? MF_CHECKED : 0),
-                CMD_BUDGET_OFF, L"关闭预算提示");
+                CMD_BUDGET_OFF, ui_text(L"关闭预算提示", L"Budget off"));
     AppendMenuW(budget, MF_STRING | (settings->mode == DEEPSEEK_BUDGET_DAILY ? MF_CHECKED : 0),
-                CMD_BUDGET_DAILY, L"显示日预算");
+                CMD_BUDGET_DAILY, ui_text(L"显示日预算", L"Use daily budget"));
     AppendMenuW(budget, MF_STRING | (settings->mode == DEEPSEEK_BUDGET_WEEKLY ? MF_CHECKED : 0),
-                CMD_BUDGET_WEEKLY, L"显示周预算");
+                CMD_BUDGET_WEEKLY, ui_text(L"显示周预算", L"Use weekly budget"));
     AppendMenuW(budget, MF_SEPARATOR, 0, NULL);
     for (int c = 0; c < DEEPSEEK_CURRENCY_COUNT; c++) {
         HMENU currency = CreatePopupMenu();
@@ -1091,17 +1104,17 @@ static void append_deepseek_budget_menu(HMENU menu) {
             int limit = settings->limits[c][p];
             wchar_t label[64];
             if (limit < 0) {
-                _snwprintf(label, ARRAYSIZE(label), L"%ls（未设置）...", budget_period_names[p]);
+                _snwprintf(label, ARRAYSIZE(label), ui_text(L"%ls（未设置）...", L"%ls (not set)..."), budget_period_name(p));
             } else {
-                _snwprintf(label, ARRAYSIZE(label), L"%ls（%ls%.2f）...", budget_period_names[p],
+                _snwprintf(label, ARRAYSIZE(label), ui_text(L"%ls（%ls%.2f）...", L"%ls (%ls%.2f)..."), budget_period_name(p),
                            deepseek_currency_symbol((DeepSeekCurrency)c), limit / 100.0);
             }
             UINT_PTR id = (UINT_PTR)(CMD_BUDGET_LIMIT_FIRST + c * DEEPSEEK_BUDGET_PERIOD_COUNT + p);
             AppendMenuW(currency, MF_STRING, id, label);
         }
-        AppendMenuW(budget, MF_POPUP, (UINT_PTR)currency, budget_currency_names[c]);
+        AppendMenuW(budget, MF_POPUP, (UINT_PTR)currency, budget_currency_name(c));
     }
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)budget, L"DeepSeek 预算");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)budget, ui_text(L"DeepSeek 预算", L"DeepSeek budget"));
 }
 
 /* ============================================================================
@@ -1115,26 +1128,33 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     HMENU menu = CreatePopupMenu();
     if (!menu) { g_app.menu_open = false; return; }
 
-    AppendMenuW(menu, MF_STRING, CMD_REFRESH, L"立即刷新额度");
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_OVERVIEW, L"展开全部配额详情");
-    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_SHOW, g_app.dock_hidden ? L"显示浮窗" : L"隐藏浮窗");
+    AppendMenuW(menu, MF_STRING, CMD_REFRESH, ui_text(L"立即刷新额度", L"Refresh now"));
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_OVERVIEW, ui_text(L"展开全部配额详情", L"Show all quotas"));
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_SHOW, g_app.dock_hidden ? ui_text(L"显示浮窗", L"Show dock") : ui_text(L"隐藏浮窗", L"Hide dock"));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 
     /* Layout submenu */
     HMENU m_layout = CreatePopupMenu();
-    AppendMenuW(m_layout, MF_STRING | (!g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_VERTICAL,   L"竖排");
-    AppendMenuW(m_layout, MF_STRING | ( g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_HORIZONTAL, L"横排胶囊");
+    AppendMenuW(m_layout, MF_STRING | (!g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_VERTICAL,   ui_text(L"竖排", L"Vertical"));
+    AppendMenuW(m_layout, MF_STRING | ( g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_HORIZONTAL, ui_text(L"横排胶囊", L"Horizontal"));
     AppendMenuW(m_layout, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 85  ? MF_CHECKED : 0), CMD_SCALE_85,  L"紧凑尺寸 (85%)");
-    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 100 ? MF_CHECKED : 0), CMD_SCALE_100, L"标准尺寸 (100%)");
-    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 120 ? MF_CHECKED : 0), CMD_SCALE_120, L"大号尺寸 (120%)");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_layout, L"浮窗布局与尺寸");
+    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 85  ? MF_CHECKED : 0), CMD_SCALE_85,  ui_text(L"紧凑尺寸 (85%)", L"Compact (85%)"));
+    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 100 ? MF_CHECKED : 0), CMD_SCALE_100, ui_text(L"标准尺寸 (100%)", L"Standard (100%)"));
+    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 120 ? MF_CHECKED : 0), CMD_SCALE_120, ui_text(L"大号尺寸 (120%)", L"Large (120%)"));
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_layout, ui_text(L"浮窗布局与尺寸", L"Layout and size"));
 
     /* Appearance submenu */
     HMENU m_theme = CreatePopupMenu();
-    AppendMenuW(m_theme, MF_STRING | ( g_app.cfg.dark_theme ? MF_CHECKED : 0), CMD_THEME_DARK,  L"深色模式");
-    AppendMenuW(m_theme, MF_STRING | (!g_app.cfg.dark_theme ? MF_CHECKED : 0), CMD_THEME_LIGHT, L"浅色模式");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_theme, L"外观主题");
+    AppendMenuW(m_theme, MF_STRING | ( g_app.cfg.dark_theme ? MF_CHECKED : 0), CMD_THEME_DARK,  ui_text(L"深色模式", L"Dark"));
+    AppendMenuW(m_theme, MF_STRING | (!g_app.cfg.dark_theme ? MF_CHECKED : 0), CMD_THEME_LIGHT, ui_text(L"浅色模式", L"Light"));
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_theme, ui_text(L"外观主题", L"Theme"));
+
+    HMENU language_menu = CreatePopupMenu();
+    AppendMenuW(language_menu, MF_STRING | (g_app.cfg.language == UI_LANGUAGE_CHINESE ? MF_CHECKED : 0),
+                CMD_LANGUAGE_CHINESE, L"简体中文");
+    AppendMenuW(language_menu, MF_STRING | (g_app.cfg.language == UI_LANGUAGE_ENGLISH ? MF_CHECKED : 0),
+                CMD_LANGUAGE_ENGLISH, L"English");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)language_menu, ui_text(L"语言 / Language", L"Language"));
 
     /* Providers visibility submenu */
     HMENU m_prov = CreatePopupMenu();
@@ -1143,16 +1163,16 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     snap_menu = g_app.snap;
     LeaveCriticalSection(&g_app.cs);
     AppendMenuW(m_prov, MF_STRING | (g_app.cfg.hide_unauth ? MF_CHECKED : 0),
-                CMD_TOGGLE_HIDE_UNAUTH, L"自动隐藏未登录项");
+                CMD_TOGGLE_HIDE_UNAUTH, ui_text(L"自动隐藏未登录项", L"Hide signed-out services"));
     AppendMenuW(m_prov, MF_SEPARATOR, 0, NULL);
     for (int i = 0; i < PROV_COUNT; i++) {
         wchar_t lbl[96];
         const wchar_t *base = provider_menu_label((ProviderId)i);
         ProviderState st = snap_menu.providers[i].state;
         if (st == STATE_NO_AUTH) {
-            _snwprintf(lbl, 96, L"%ls  [未登录]", base);
+            _snwprintf(lbl, 96, ui_text(L"%ls  [未登录]", L"%ls  [Signed out]"), base);
         } else if (st == STATE_OK) {
-            _snwprintf(lbl, 96, L"%ls  [已接入]", base);
+            _snwprintf(lbl, 96, ui_text(L"%ls  [已接入]", L"%ls  [Connected]"), base);
         } else {
             wcsncpy(lbl, base, 95);
         }
@@ -1160,15 +1180,15 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
         AppendMenuW(m_prov, MF_STRING | (g_app.cfg.visible[i] ? MF_CHECKED : 0),
                     (UINT_PTR)(CMD_VIS_BASE + i), lbl);
     }
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_prov, L"显示订阅项");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_prov, ui_text(L"显示订阅项", L"Visible subscriptions"));
     append_deepseek_budget_menu(menu);
 
     /* Refresh interval submenu */
     HMENU m_int = CreatePopupMenu();
-    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 60  ? MF_CHECKED : 0), CMD_INTERVAL_60,  L"每 1 分钟");
-    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 120 ? MF_CHECKED : 0), CMD_INTERVAL_120, L"每 2 分钟（推荐）");
-    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 300 ? MF_CHECKED : 0), CMD_INTERVAL_300, L"每 5 分钟");
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_int, L"自动刷新频率");
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 60  ? MF_CHECKED : 0), CMD_INTERVAL_60,  ui_text(L"每 1 分钟", L"Every 1 minute"));
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 120 ? MF_CHECKED : 0), CMD_INTERVAL_120, ui_text(L"每 2 分钟（推荐）", L"Every 2 minutes (recommended)"));
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 300 ? MF_CHECKED : 0), CMD_INTERVAL_300, ui_text(L"每 5 分钟", L"Every 5 minutes"));
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_int, ui_text(L"自动刷新频率", L"Auto-refresh interval"));
 
     /* Auto-collapse submenu (both docked floating pill & popup detail card) */
     HMENU m_hide = CreatePopupMenu();
@@ -1178,17 +1198,17 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     if (edge_is_custom) {
         wchar_t sv[24];
         format_secs_short(ems, sv, 24);
-        _snwprintf(edge_custom_lbl, 64, L"自定义贴边收起秒数 (%ls)...", sv);
+        _snwprintf(edge_custom_lbl, 64, ui_text(L"自定义贴边收起秒数 (%ls)...", L"Custom edge collapse (%ls)..."), sv);
     } else {
-        wcsncpy(edge_custom_lbl, L"自定义贴边收起秒数...", 63);
+        wcsncpy(edge_custom_lbl, ui_text(L"自定义贴边收起秒数...", L"Custom edge collapse..."), 63);
     }
     edge_custom_lbl[63] = L'\0';
 
-    AppendMenuW(m_hide, MF_STRING | (ems == 0     ? MF_CHECKED : 0), CMD_EDGE_HIDE_OFF, L"浮窗贴边收起：关闭");
-    AppendMenuW(m_hide, MF_STRING | (ems == 2000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_2S,  L"浮窗贴边收起：2 秒");
-    AppendMenuW(m_hide, MF_STRING | (ems == 3000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_3S,  L"浮窗贴边收起：3 秒");
-    AppendMenuW(m_hide, MF_STRING | (ems == 5000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_5S,  L"浮窗贴边收起：5 秒");
-    AppendMenuW(m_hide, MF_STRING | (ems == 10000 ? MF_CHECKED : 0), CMD_EDGE_HIDE_10S, L"浮窗贴边收起：10 秒");
+    AppendMenuW(m_hide, MF_STRING | (ems == 0     ? MF_CHECKED : 0), CMD_EDGE_HIDE_OFF, ui_text(L"浮窗贴边收起：关闭", L"Edge collapse off"));
+    AppendMenuW(m_hide, MF_STRING | (ems == 2000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_2S,  ui_text(L"浮窗贴边收起：2 秒", L"Edge collapse after 2 s"));
+    AppendMenuW(m_hide, MF_STRING | (ems == 3000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_3S,  ui_text(L"浮窗贴边收起：3 秒", L"Edge collapse after 3 s"));
+    AppendMenuW(m_hide, MF_STRING | (ems == 5000  ? MF_CHECKED : 0), CMD_EDGE_HIDE_5S,  ui_text(L"浮窗贴边收起：5 秒", L"Edge collapse after 5 s"));
+    AppendMenuW(m_hide, MF_STRING | (ems == 10000 ? MF_CHECKED : 0), CMD_EDGE_HIDE_10S, ui_text(L"浮窗贴边收起：10 秒", L"Edge collapse after 10 s"));
     AppendMenuW(m_hide, MF_STRING | (edge_is_custom ? MF_CHECKED : 0), CMD_EDGE_HIDE_CUSTOM, edge_custom_lbl);
     AppendMenuW(m_hide, MF_SEPARATOR, 0, NULL);
 
@@ -1198,30 +1218,35 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     if (card_is_custom) {
         wchar_t sv[24];
         format_secs_short(cms, sv, 24);
-        _snwprintf(card_custom_lbl, 64, L"自定义卡片隐藏秒数 (%ls)...", sv);
+        _snwprintf(card_custom_lbl, 64, ui_text(L"自定义卡片隐藏秒数 (%ls)...", L"Custom detail hide delay (%ls)..."), sv);
     } else {
-        wcsncpy(card_custom_lbl, L"自定义卡片隐藏秒数...", 63);
+        wcsncpy(card_custom_lbl, ui_text(L"自定义卡片隐藏秒数...", L"Custom detail hide delay..."), 63);
     }
     card_custom_lbl[63] = L'\0';
 
-    AppendMenuW(m_hide, MF_STRING | (cms == 500  ? MF_CHECKED : 0), CMD_CARD_HIDE_05S, L"详情卡片隐藏：0.5 秒");
-    AppendMenuW(m_hide, MF_STRING | (cms == 1000 ? MF_CHECKED : 0), CMD_CARD_HIDE_1S,  L"详情卡片隐藏：1 秒");
-    AppendMenuW(m_hide, MF_STRING | (cms == 2000 ? MF_CHECKED : 0), CMD_CARD_HIDE_2S,  L"详情卡片隐藏：2 秒");
-    AppendMenuW(m_hide, MF_STRING | (cms == 3000 ? MF_CHECKED : 0), CMD_CARD_HIDE_3S,  L"详情卡片隐藏：3 秒");
-    AppendMenuW(m_hide, MF_STRING | (cms == 5000 ? MF_CHECKED : 0), CMD_CARD_HIDE_5S,  L"详情卡片隐藏：5 秒");
+    AppendMenuW(m_hide, MF_STRING | (cms == 500  ? MF_CHECKED : 0), CMD_CARD_HIDE_05S, ui_text(L"详情卡片隐藏：0.5 秒", L"Hide details after 0.5 s"));
+    AppendMenuW(m_hide, MF_STRING | (cms == 1000 ? MF_CHECKED : 0), CMD_CARD_HIDE_1S,  ui_text(L"详情卡片隐藏：1 秒", L"Hide details after 1 s"));
+    AppendMenuW(m_hide, MF_STRING | (cms == 2000 ? MF_CHECKED : 0), CMD_CARD_HIDE_2S,  ui_text(L"详情卡片隐藏：2 秒", L"Hide details after 2 s"));
+    AppendMenuW(m_hide, MF_STRING | (cms == 3000 ? MF_CHECKED : 0), CMD_CARD_HIDE_3S,  ui_text(L"详情卡片隐藏：3 秒", L"Hide details after 3 s"));
+    AppendMenuW(m_hide, MF_STRING | (cms == 5000 ? MF_CHECKED : 0), CMD_CARD_HIDE_5S,  ui_text(L"详情卡片隐藏：5 秒", L"Hide details after 5 s"));
     AppendMenuW(m_hide, MF_STRING | (card_is_custom ? MF_CHECKED : 0), CMD_CARD_HIDE_CUSTOM, card_custom_lbl);
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_hide, L"自动收起设置");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_hide, ui_text(L"自动收起设置", L"Auto-hide"));
 
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | (g_app.cfg.show_pace_dots ? MF_CHECKED : 0), CMD_TOGGLE_PACE_DOTS, L"显示建议用量白点");
-    AppendMenuW(menu, MF_STRING | (g_app.cfg.always_on_top  ? MF_CHECKED : 0), CMD_TOGGLE_TOPMOST,   L"始终置顶");
-    AppendMenuW(menu, MF_STRING | (g_app.cfg.lock_position  ? MF_CHECKED : 0), CMD_TOGGLE_LOCK,      L"锁定浮窗位置");
-    AppendMenuW(menu, MF_STRING | (g_app.cfg.snap_edges     ? MF_CHECKED : 0), CMD_TOGGLE_SNAP,      L"边缘自动吸附");
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.show_pace_dots ? MF_CHECKED : 0), CMD_TOGGLE_PACE_DOTS, ui_text(L"显示建议用量白点", L"Show suggested pace markers"));
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.always_on_top  ? MF_CHECKED : 0), CMD_TOGGLE_TOPMOST,   ui_text(L"始终置顶", L"Always on top"));
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.lock_position  ? MF_CHECKED : 0), CMD_TOGGLE_LOCK,      ui_text(L"锁定浮窗位置", L"Lock dock position"));
+    AppendMenuW(menu, MF_STRING | (g_app.cfg.snap_edges     ? MF_CHECKED : 0), CMD_TOGGLE_SNAP,      ui_text(L"边缘自动吸附", L"Snap to screen edges"));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | (config_is_autostart_enabled() ? MF_CHECKED : 0), CMD_TOGGLE_AUTOSTART, L"开机自动启动");
-    AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG_DIR, L"打开便携配置目录");
+    AutostartState startup = config_autostart_state();
+    const wchar_t *startup_label = startup == AUTOSTART_WINDOWS_DISABLED
+        ? ui_text(L"开机自启（Windows 已禁用）", L"Start at sign-in (disabled by Windows)")
+        : ui_text(L"开机自动启动", L"Start at sign-in");
+    AppendMenuW(menu, MF_STRING | (startup == AUTOSTART_ENABLED ? MF_CHECKED : 0),
+                CMD_TOGGLE_AUTOSTART, startup_label);
+    AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG_DIR, ui_text(L"打开便携配置目录", L"Open configuration folder"));
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, CMD_EXIT, L"退出 QuotaDock");
+    AppendMenuW(menu, MF_STRING, CMD_EXIT, ui_text(L"退出 QuotaDock", L"Quit QuotaDock"));
 
     SetForegroundWindow(hwnd);
     UINT cmd = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
@@ -1323,8 +1348,8 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             double def_s = (g_app.cfg.edge_hide_ms > 0) ? ((double)g_app.cfg.edge_hide_ms / 1000.0) : 3.0;
             double val = def_s;
             if (show_custom_seconds_dialog(
-                    L"自定义贴边自动收起时间",
-                    L"鼠标移开后浮窗自动贴边收起的秒数（0 表示关闭，范围 0.5 ~ 300 秒）：",
+                    ui_text(L"自定义贴边自动收起时间", L"Edge collapse delay"),
+                    ui_text(L"鼠标移开后浮窗自动贴边收起的秒数（0 表示关闭，范围 0.5 ~ 300 秒）：", L"Seconds before the dock collapses. Enter 0 for Off or 0.5 to 300 seconds."),
                     def_s, 0.5, 300.0, true, &val)) {
                 g_app.cfg.edge_hide_ms = (val < 1e-6) ? 0 : (int)lround(val * 1000.0);
                 if (g_app.cfg.edge_hide_ms == 0) expand_dock_instant();
@@ -1346,8 +1371,8 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             double def_s = (double)g_app.cfg.card_hide_ms / 1000.0;
             double val = def_s;
             if (show_custom_seconds_dialog(
-                    L"自定义详情卡片隐藏时间",
-                    L"鼠标移开后详情卡片自动隐藏的秒数（支持小数如 0.5，范围 0.1 ~ 60 秒）：",
+                    ui_text(L"自定义详情卡片隐藏时间", L"Detail hide delay"),
+                    ui_text(L"鼠标移开后详情卡片自动隐藏的秒数（支持小数如 0.5，范围 0.1 ~ 60 秒）：", L"Seconds before the detail card hides. Enter 0.1 to 60 seconds."),
                     def_s, 0.1, 60.0, false, &val)) {
                 g_app.cfg.card_hide_ms = (int)lround(val * 1000.0);
                 need_save = true;
@@ -1372,10 +1397,27 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
         case CMD_INTERVAL_300:
             g_app.cfg.refresh_secs = 300; reset_refresh_timer(); need_save = true; break;
         case CMD_TOGGLE_AUTOSTART: {
-            bool cur = config_is_autostart_enabled();
-            config_set_autostart(!cur);
+            AutostartState state = config_autostart_state();
+            bool enable = state != AUTOSTART_ENABLED;
+            if (state != AUTOSTART_WINDOWS_DISABLED && !config_set_autostart(enable)) {
+                MessageBoxW(hwnd, ui_text(L"无法更新开机自启。请检查程序路径和注册表权限。",
+                                         L"Could not update startup. Check the app path and registry permissions."),
+                            APP_NAME_W, MB_ICONWARNING | MB_OK);
+            } else if (enable && config_autostart_state() == AUTOSTART_WINDOWS_DISABLED) {
+                ShellExecuteW(hwnd, L"open", L"ms-settings:startupapps", NULL, NULL, SW_SHOWNORMAL);
+            }
             break;
         }
+        case CMD_LANGUAGE_CHINESE:
+        case CMD_LANGUAGE_ENGLISH:
+            g_app.cfg.language = cmd == CMD_LANGUAGE_ENGLISH ? UI_LANGUAGE_ENGLISH : UI_LANGUAGE_CHINESE;
+            ui_set_language(g_app.cfg.language);
+            SetWindowTextW(g_app.hwnd_dock, app_window_title());
+            tray_add_or_update(false);
+            repaint_dock();
+            repaint_card();
+            need_save = true;
+            break;
         case CMD_OPEN_CONFIG_DIR: {
             wchar_t ini[MAX_PATH * 2] = {0};
             config_get_ini_path(ini, MAX_PATH * 2);
@@ -2084,11 +2126,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
 
     int argc = 0;
     bool isolated = false;
+    bool autostart = false;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         int cli_rc = run_cli_mode(argc, argv);
         for (int i = 1; i < argc; i++) {
             if (wcscmp(argv[i], L"--isolated") == 0) isolated = true;
+            if (wcscmp(argv[i], L"--autostart") == 0) autostart = true;
         }
         LocalFree(argv);
         if (cli_rc >= 0) return cli_rc;
@@ -2099,8 +2143,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
     if (!isolated) {
         hmutex = CreateMutexW(NULL, TRUE, L"Local\\QuotaDock_SingleInstance_Mutex_v1");
         if (hmutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            HWND existing = FindWindowW(L"QuotaDockMainWnd", NULL);
-            if (existing) PostMessageW(existing, WM_APP_SHOW_DOCK, 0, 0);
+            if (!autostart) {
+                HWND existing = FindWindowW(L"QuotaDockMainWnd", NULL);
+                if (existing) PostMessageW(existing, WM_APP_SHOW_DOCK, 0, 0);
+            }
             CloseHandle(hmutex);
             return 0;
         }
@@ -2116,14 +2162,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
     InitializeCriticalSection(&g_app.cs);
 
     config_load(&g_app.cfg);
+    ui_set_language(g_app.cfg.language);
     config_load_deepseek_ledger(&g_app.deepseek_ledger);
-    if (!isolated) config_sync_autostart_path();
+    if (!isolated && !autostart) config_sync_autostart_path();
     providers_init_defaults(&g_app.snap);
 
     ULONG_PTR gdip_token = 0;
     GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
     if (GdiplusStartup(&gdip_token, &gsi, NULL) != GDIP_OK) {
-        MessageBoxW(NULL, L"GDI+ 初始化失败。", APP_NAME_W, MB_ICONERROR);
+        MessageBoxW(NULL, ui_text(L"GDI+ 初始化失败。", L"Could not initialize GDI+."), APP_NAME_W, MB_ICONERROR);
         DeleteCriticalSection(&g_app.cs);
         if (hmutex) CloseHandle(hmutex);
         return 1;
@@ -2159,7 +2206,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
 
     DWORD ex_dock = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
                     (g_app.cfg.always_on_top ? WS_EX_TOPMOST : 0);
-    g_app.hwnd_dock = CreateWindowExW(ex_dock, L"QuotaDockMainWnd", APP_TITLE_W,
+    g_app.hwnd_dock = CreateWindowExW(ex_dock, L"QuotaDockMainWnd", app_window_title(),
                                       WS_POPUP, 0, 0, 64, 160, NULL, NULL, hinst, NULL);
 
     DWORD ex_card = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |

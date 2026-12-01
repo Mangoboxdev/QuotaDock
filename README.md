@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Mangoboxdev/QuotaDock)](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-面向 Windows 的纯 **C11** 轻量便携版 AI 订阅额度桌面浮窗，支持 **10 大主流 AI 编程订阅/余额平台**（Codex、反重力 Antigravity、Claude、GitHub Copilot、DeepSeek、Grok、Cursor、OpenCode Go、Kimi Code、MiniMax Code），内置并发拉取、1% 精度匀速建议剩余线白点、自动隐藏未登录项、四边磁吸、贴边自动收起与开机自启。
+面向 Windows 的纯 **C11** 轻量便携版 AI 订阅额度桌面浮窗，支持 **10 大主流 AI 编程订阅/余额平台**（Codex、Antigravity、Claude、GitHub Copilot、DeepSeek、Grok、Cursor、OpenCode Go、Kimi Code、MiniMax Code），内置并发拉取、1% 精度匀速建议剩余线白点、自动隐藏未登录项、四边磁吸、贴边自动收起与开机自启。
 
 <p align="center">
   <img src="docs/preview_dock_dark.png" alt="Dark vertical dock" height="320" />
@@ -30,7 +30,7 @@
   - 支持在菜单中预设或**弹窗自定义秒数**：
     - **浮窗贴边自动收起**：鼠标移开设定秒数后通过 150ms 缓动动画缩成带各平台状态小点的极简贴边细条，鼠标贴边即刻滑出。
     - **详情卡片自动隐藏**：鼠标移开三个点 / 圆环 / 卡片后按自定义秒数自动隐藏（默认 `0.5 秒`）。
-- **便携免安装 + 一键开机自启**：所有配置保存在程序同目录 `QuotaDock.ini`；开机自启写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，移动便携目录后自动同步路径。
+- **便携免安装和开机自启**。设置保存在 `QuotaDock.ini`。自启登记在当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，登录 Windows 后启动。登记的路径失效时，手动运行新位置的程序可修复。
 
 ## 下载与使用
 
@@ -40,6 +40,7 @@
 
 - **悬停「三个点」**：弹出已接入订阅的总览卡片，移开后按自定义时间自动隐藏（默认 `0.5 秒`）。
 - **悬停单个圆环**：无焦点弹出该平台详情卡片。
+- **切换界面语言**。右键浮窗或托盘图标，在「语言 / Language」中选择简体中文或 English。选择会在下次启动时恢复。
 - **单击圆环 / 托盘图标**：展开或收起全部订阅总览（点击卡片右上角刷新图标可立即刷新）。
 - **按住拖动**：自由移动浮窗位置，靠近屏幕四边自动实时磁吸并记忆坐标。
 - **右键浮窗 / 右键托盘图标**：切换竖排/横排、85%/100%/120% 尺寸、深浅主题、显示订阅项（含「自动隐藏未登录项」）、自动收起秒数、建议用量白点、始终置顶、锁定位置、边缘吸附、开机自启。
@@ -57,7 +58,7 @@
 | 平台 | 自动识别来源 | 数据接口与指标 |
 | --- | --- | --- |
 | **Codex** | `%CODEX_HOME%\auth.json` 或 `%USERPROFILE%\.codex\auth.json` | `chatgpt.com/backend-api/wham/usage`（5 小时 + 每周） |
-| **反重力 (Antigravity)** | Windows 凭据管理器 `gemini:antigravity` / `~/.gemini/...` 或已登录的本地客户端 | 云端或本地客户端的完整额度汇总（Gemini 和 Claude/GPT 5 小时及每周） |
+| **Antigravity** | Windows 凭据管理器 `gemini:antigravity` / `~/.gemini/...` 或已登录的本地客户端 | 云端或本地客户端的完整额度汇总（Gemini 和 Claude/GPT 5 小时及每周） |
 | **Claude** | `CLAUDE_CODE_OAUTH_TOKEN` → Windows 凭据管理器 `Claude Code-credentials` → `~/.claude/.credentials.json` | `api.anthropic.com/api/oauth/usage`（5 小时 + 每周 + Sonnet/Opus） |
 | **GitHub Copilot** | `COPILOT_GITHUB_TOKEN` → Windows 凭据管理器（`copilot-cli` / `gh:github.com`）→ `github-copilot/{apps,hosts}.json` → `GH_TOKEN` / `GITHUB_TOKEN` | `api.github.com/copilot_internal/user`（月度高级请求剩余比例、次数与重置日） |
 | **DeepSeek** | `~/.dsh/.credentials.yaml`（DeepSeek Harness 平台登录态）→ `DEEPSEEK_API_KEY` | `platform.deepseek.com/api/v0/users/get_user_summary` & `api.deepseek.com/user/balance`（CNY/USD 充值与赠送余额） |

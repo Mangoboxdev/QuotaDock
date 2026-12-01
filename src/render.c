@@ -808,18 +808,24 @@ static void draw_progress_bar(GpGraphics *g, const ThemePalette *pal, ARGB fill_
     }
 }
 
+static REAL quota_label_width(REAL scale) {
+    return (ui_get_language() == UI_LANGUAGE_ENGLISH ? 92.0f : 64.0f) * scale;
+}
+
 static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
                                 GpFont *font_sm, GpFont *font_sm_bold,
                                 const QuotaWindow *w, double now_secs, bool show_pace,
                                 REAL left_x, REAL content_w, REAL y, REAL row_h, REAL s) {
-    REAL lbl_w = 64.0f * s;
+    REAL lbl_w = quota_label_width(s);
     REAL pct_w = 38.0f * s;
     REAL rst_w = 58.0f * s;
     REAL gap   = 7.0f * s;
     REAL bar_x = left_x + lbl_w + gap;
     REAL bar_w = fmaxf(30.0f * s, content_w - lbl_w - pct_w - rst_w - gap * 3.0f);
 
-    draw_text_aligned(g, w->label, font_sm, left_x, y, lbl_w, row_h, pal->text_muted, StringAlignmentNear);
+    wchar_t label[MAX_LABEL_LEN];
+    draw_text_aligned(g, ui_provider_text(w->label, label, ARRAYSIZE(label)),
+                      font_sm, left_x, y, lbl_w, row_h, pal->text_muted, StringAlignmentNear);
     UsageTone tone = quota_usage_tone(w->remaining_percent);
     ARGB fill_col = tone_color(pal, tone);
     double marker = show_pace ? quota_pace_remaining_pct(w, now_secs) : -1.0;
@@ -828,7 +834,7 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
     /* 3. Remaining percent (or "不限量" when unlimited) */
     wchar_t pct_buf[24];
     if (w->extra[0] && wcscmp(w->extra, L"不限量") == 0) {
-        wcsncpy(pct_buf, L"不限量", 23);
+        wcsncpy(pct_buf, ui_text(L"不限量", L"∞"), 23);
         pct_buf[23] = L'\0';
     } else {
         _snwprintf(pct_buf, 24, L"%d%%", w->remaining_percent);
@@ -840,11 +846,11 @@ static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
     /* 4. Reset countdown */
     wchar_t rst_buf[32] = {0};
     if (w->cached) {
-        wcscpy(rst_buf, L"缓存");
+        wcscpy(rst_buf, ui_text(L"缓存", L"Cached"));
     } else if (w->resets_at > 0.0) {
         format_reset_countdown(w->resets_at, now_secs, rst_buf, 32);
     } else if (w->remaining_percent >= 100) {
-        wcsncpy(rst_buf, L"满额", 31);
+        wcsncpy(rst_buf, ui_text(L"满额", L"Full"), 31);
     }
     draw_text_aligned(g, rst_buf, font_sm, bar_x + bar_w + gap + pct_w + gap, y, rst_w, row_h, pal->text_muted, StringAlignmentFar);
 }
@@ -853,7 +859,7 @@ static REAL draw_deepseek_rows(GpGraphics *g, const ThemePalette *pal, bool show
                                GpFont *font_sm, GpFont *font_sm_bold, const ProviderQuota *pq,
                                REAL left_x, REAL content_w, REAL y, REAL s) {
     const DeepSeekBudgetView *budget = &pq->deepseek_budget;
-    const REAL row_h = 21.0f * s, label_w = 64.0f * s, amount_w = 103.0f * s, gap = 7.0f * s;
+    const REAL row_h = 21.0f * s, label_w = quota_label_width(s), amount_w = 103.0f * s, gap = 7.0f * s;
     REAL bar_x = left_x + label_w + gap;
     REAL bar_w = fmaxf(30.0f * s, content_w - label_w - amount_w - gap * 2.0f);
     REAL amount_x = bar_x + bar_w + gap;
@@ -862,14 +868,14 @@ static REAL draw_deepseek_rows(GpGraphics *g, const ThemePalette *pal, bool show
     ARGB amount_color = tone == TONE_NEUTRAL ? pal->text_primary : fill;
     double marker = show_pace && budget->has_budget ? budget->marker_pct : -1.0;
 
-    draw_text_aligned(g, L"余额", font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
+    draw_text_aligned(g, ui_text(L"余额", L"Balance"), font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
     draw_progress_bar(g, pal, fill, budget->balance_pct, marker, bar_x, bar_w, y, row_h, s);
     draw_text_aligned(g, pq->balance_primary, font_sm_bold, amount_x, y, amount_w, row_h, amount_color, StringAlignmentFar);
     y += 22.0f * s;
 
     if (!show_deepseek_budget_row(budget)) return y;
 
-    const wchar_t *label = budget->mode == DEEPSEEK_BUDGET_DAILY ? L"日预算" : L"周预算";
+    const wchar_t *label = budget->mode == DEEPSEEK_BUDGET_DAILY ? ui_text(L"日预算", L"Daily budget") : ui_text(L"周预算", L"Weekly budget");
     draw_text_aligned(g, label, font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
     if (budget->has_budget) {
         int64_t limit = budget->spent_cents + budget->remaining_cents;
@@ -884,7 +890,7 @@ static REAL draw_deepseek_rows(GpGraphics *g, const ThemePalette *pal, bool show
         draw_text_aligned(g, amount, font_sm_bold, amount_x, y, amount_w, row_h, amount_color, StringAlignmentFar);
     } else {
         draw_progress_bar(g, pal, fill, 0.0, -1.0, bar_x, bar_w, y, row_h, s);
-        draw_text_aligned(g, L"未设置", font_sm, amount_x, y, amount_w, row_h, pal->text_muted, StringAlignmentFar);
+        draw_text_aligned(g, ui_text(L"未设置", L"Not set"), font_sm, amount_x, y, amount_w, row_h, pal->text_muted, StringAlignmentFar);
     }
     return y + 22.0f * s;
 }
@@ -907,16 +913,18 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
         if (pq->id == PROV_ANTIGRAVITY && _wcsicmp(badge, L"Antigravity") == 0) {
             badge = L"Google AI";
         }
-        draw_text_aligned(g, badge, font_xs, col_x + col_w - 94.0f * s, y, 94.0f * s, 22.0f * s,
+        wchar_t badge_text[64];
+        draw_text_aligned(g, ui_provider_text(badge, badge_text, ARRAYSIZE(badge_text)),
+                          font_xs, col_x + col_w - 94.0f * s, y, 94.0f * s, 22.0f * s,
                           pal->text_muted, StringAlignmentFar);
     } else if (pq->state == STATE_NO_AUTH) {
-        draw_text_aligned(g, L"未登录", font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
+        draw_text_aligned(g, ui_text(L"未登录", L"Signed out"), font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
                           pal->text_muted, StringAlignmentFar);
     } else if (pq->state == STATE_ERROR) {
-        draw_text_aligned(g, L"读取失败", font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
+        draw_text_aligned(g, ui_text(L"读取失败", L"Read error"), font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
                           pal->tone_critical, StringAlignmentFar);
     } else if (pq->state == STATE_LOADING) {
-        draw_text_aligned(g, L"加载中", font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
+        draw_text_aligned(g, ui_text(L"加载中", L"Loading"), font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
                           pal->text_muted, StringAlignmentFar);
     }
 
@@ -926,7 +934,9 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
     REAL sub_w = col_w - 22.0f * s;
 
     if (pq->state != STATE_OK || (!pq->is_balance_mode && !pq->primary.valid && !pq->secondary.valid)) {
-        const wchar_t *msg = pq->status_msg[0] ? pq->status_msg : L"暂无可用配额数据";
+        wchar_t localized[MAX_STATUS_LEN];
+        const wchar_t *msg = pq->status_msg[0] ? ui_provider_text(pq->status_msg, localized, ARRAYSIZE(localized))
+                                              : ui_text(L"暂无可用配额数据", L"No quota data available");
         draw_text_aligned(g, msg, font_xs, sub_x, y, sub_w, 20.0f * s, pal->text_muted, StringAlignmentNear);
         y += 22.0f * s;
     } else if (pq->is_balance_mode) {
@@ -934,20 +944,23 @@ static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const 
     } else if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
         for (int gi = 0; gi < pq->group_count; gi++) {
             const QuotaGroup *gr = &pq->groups[gi];
-            draw_text_aligned(g, gr->name, font_xs, sub_x, y, sub_w, 17.0f * s,
+            wchar_t group[MAX_LABEL_LEN];
+            draw_text_aligned(g, ui_provider_text(gr->name, group, ARRAYSIZE(group)), font_xs, sub_x, y, sub_w, 17.0f * s,
                               pal->text_secondary, StringAlignmentNear);
             y += 18.0f * s;
             const QuotaWindow *windows[] = {&gr->primary, &gr->secondary};
-            const wchar_t *labels[] = {L"5小时", L"每周"};
+            const wchar_t *labels[] = {ui_text(L"5小时", L"5 hours"), ui_text(L"每周", L"Weekly")};
             for (size_t i = 0; i < ARRAYSIZE(windows); i++) {
                 if (quota_window_is_displayable(windows[i], now_secs)) {
                     draw_window_bar_row(g, pal, font_sm, font_sm_bold, windows[i], now_secs,
                                         cfg->show_pace_dots && !windows[i]->cached, sub_x, sub_w, y, 21.0f * s, s);
                 } else {
-                    draw_text_aligned(g, labels[i], font_sm, sub_x, y, 64.0f * s, 21.0f * s,
+                    REAL label_w = quota_label_width(s);
+                    REAL bar_offset = label_w + 7.0f * s;
+                    draw_text_aligned(g, labels[i], font_sm, sub_x, y, label_w, 21.0f * s,
                                       pal->text_muted, StringAlignmentNear);
-                    draw_text_aligned(g, L"暂无数据", font_sm, sub_x + 71.0f * s, y,
-                                      sub_w - 71.0f * s, 21.0f * s, pal->text_muted, StringAlignmentNear);
+                    draw_text_aligned(g, ui_text(L"暂无数据", L"No data"), font_sm, sub_x + bar_offset, y,
+                                      sub_w - bar_offset, 21.0f * s, pal->text_muted, StringAlignmentNear);
                 }
                 y += 22.0f * s;
             }
@@ -1017,18 +1030,18 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
 
     /* ---- Card Header ---- */
     svg_draw_gauge_icon(g, ix, y + 3.0f * s, 16.0f * s, pal.text_primary);
-    draw_text_aligned(g, L"订阅配额", font_title, ix + 22.0f * s, y, 100.0f * s, 22.0f * s,
+    draw_text_aligned(g, ui_text(L"订阅配额", L"Quotas"), font_title, ix + 22.0f * s, y, 100.0f * s, 22.0f * s,
                       pal.text_primary, StringAlignmentNear);
 
     /* Last update time */
     wchar_t upd_buf[40] = {0};
     if (snap->is_refreshing) {
-        wcsncpy(upd_buf, L"刷新中...", 39);
+        wcsncpy(upd_buf, ui_text(L"刷新中...", L"Refreshing..."), 39);
     } else if (snap->last_refresh_all > 0) {
         wchar_t hm[16] = {0};
         format_clock_hm(snap->last_refresh_all, hm, 16);
         if (hm[0]) {
-            _snwprintf(upd_buf, 40, L"%ls 更新", hm);
+            _snwprintf(upd_buf, 40, ui_text(L"%ls 更新", L"Updated %ls"), hm);
             upd_buf[39] = L'\0';
         }
     }
@@ -1148,7 +1161,7 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
         }
     }
     if (wallet_only && !wallet_marker) {
-        draw_text_aligned(g, L"余额条以历史最高余额为满格", font_xs, ix, y, iw, 19.0f * s,
+        draw_text_aligned(g, ui_text(L"余额条以历史最高余额为满格", L"Full bar = highest recorded balance"), font_xs, ix, y, iw, 19.0f * s,
                           pal.text_muted, StringAlignmentNear);
     } else {
         REAL dcx = ix + 4.5f * s;
@@ -1164,9 +1177,9 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
             GdipFillEllipse(g, (GpBrush *)dot, dcx - dr, dcy - dr, dr * 2.0f, dr * 2.0f);
             GdipDeleteBrush((GpBrush *)dot);
         }
-        const wchar_t *legend = L"白点 = 匀速建议剩余线（上弧短周期 / 下弧长周期）";
-        if (wallet_only) legend = L"白点 = 建议剩余余额";
-        else if (wallet_marker) legend = L"白点 = 匀速建议剩余（DeepSeek 按日／周预算）";
+        const wchar_t *legend = ui_text(L"白点 = 匀速建议剩余线（上弧短周期 / 下弧长周期）", L"Dot = suggested remaining (top short / bottom long)");
+        if (wallet_only) legend = ui_text(L"白点 = 建议剩余余额", L"Dot = suggested remaining balance");
+        else if (wallet_marker) legend = ui_text(L"白点 = 匀速建议剩余（DeepSeek 按日／周预算）", L"Dot = suggested remaining (DeepSeek uses budget)");
         draw_text_aligned(g, legend,
                           font_xs, ix + 13.0f * s, y, iw - 13.0f * s, 19.0f * s,
                           pal.text_muted, StringAlignmentNear);

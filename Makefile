@@ -4,14 +4,14 @@ CFLAGS  = -std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -DUNICODE -D_UNICODE 
 LDFLAGS = -mwindows -municode -static-libgcc -s
 LIBS    = -luser32 -lgdi32 -lgdiplus -lwinhttp -ladvapi32 -lshell32 -lcrypt32 -lole32 -lm
 
-SRCS = src/main.c src/render.c src/svg_path.c src/providers.c src/http_win.c src/config.c src/util.c src/json_min.c src/deepseek_budget.c
+SRCS = src/main.c src/render.c src/svg_path.c src/providers.c src/http_win.c src/config.c src/util.c src/json_min.c src/deepseek_budget.c src/language.c
 HDRS = $(wildcard src/*.h)
 OBJS = $(SRCS:src/%.c=build/%.o) build/app_res.o
 TARGET = build/QuotaDock.exe
 TEST_TARGET = build/tests/test_core.exe
-TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o build/deepseek_budget.o
+TEST_OBJS = build/config.o build/json_min.o build/util.o build/svg_path.o build/render.o build/deepseek_budget.o build/language.o
 AGY_TEST_TARGET = build/tests/test_antigravity.exe
-AGY_TEST_OBJS = build/providers.o build/http_win.o build/json_min.o build/util.o build/deepseek_budget.o
+AGY_TEST_OBJS = build/providers.o build/http_win.o build/json_min.o build/util.o build/deepseek_budget.o build/language.o
 AGY_TEST_WRAPS = -Wl,--wrap=http_win_send,--wrap=credman_read_utf8,--wrap=get_user_home_w,--wrap=now_unix_secs
 
 ifeq ($(strip $(shell echo $$0)),$$0)

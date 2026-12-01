@@ -1,11 +1,13 @@
 #include "config.h"
 #include "util.h"
+#include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define RUN_REG_KEY  L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RUN_VAL_NAME L"QuotaDock"
+#define STARTUP_APPROVED_RUN L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
 #define BUDGET_SECTION L"DeepSeekBudget"
 
 static const wchar_t *const budget_limit_keys[DEEPSEEK_CURRENCY_COUNT][DEEPSEEK_BUDGET_PERIOD_COUNT] = {
@@ -32,6 +34,7 @@ void config_init_defaults(AppConfig *cfg) {
     cfg->card_hide_ms = 500;       /* 0.5s default popup card auto-hide delay */
     cfg->opacity = 246;
     cfg->refresh_secs = 120;
+    cfg->language = UI_LANGUAGE_CHINESE;
     for (int i = 0; i < PROV_COUNT; i++) {
         cfg->visible[i] = (i != PROV_MINIMAX); /* MiniMax defaults hidden until toggled on */
     }
@@ -127,6 +130,10 @@ void config_load(AppConfig *cfg) {
     cfg->ring_scale_pct = (int)GetPrivateProfileIntW(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
     cfg->refresh_secs   = (int)GetPrivateProfileIntW(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
 
+    wchar_t language[16];
+    GetPrivateProfileStringW(L"General", L"Language", L"zh-CN", language, ARRAYSIZE(language), ini);
+    if (_wcsicmp(language, L"en-US") == 0) cfg->language = UI_LANGUAGE_ENGLISH;
+
     int mode = read_signed_int_ini(BUDGET_SECTION, L"Mode", cfg->deepseek_budget.mode, ini);
     if (mode >= DEEPSEEK_BUDGET_OFF && mode <= DEEPSEEK_BUDGET_WEEKLY) {
         cfg->deepseek_budget.mode = (DeepSeekBudgetMode)mode;
@@ -193,6 +200,8 @@ void config_save(const AppConfig *cfg) {
     write_int_ini(L"Window", L"Opacity", cfg->opacity, ini);
     write_int_ini(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
     write_int_ini(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
+    WritePrivateProfileStringW(L"General", L"Language",
+                               cfg->language == UI_LANGUAGE_ENGLISH ? L"en-US" : L"zh-CN", ini);
 
     for (int i = 0; i < PROV_COUNT; i++) {
         write_int_ini(L"Providers", provider_ini_key((ProviderId)i), cfg->visible[i] ? 1 : 0, ini);
@@ -219,63 +228,91 @@ bool config_save_deepseek_ledger(DeepSeekBudgetLedger *ledger) {
     return WritePrivateProfileStructW(BUDGET_SECTION, L"LedgerV1", ledger, sizeof(*ledger), ini) != 0;
 }
 
-bool config_is_autostart_enabled(void) {
-    HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_KEY, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return false;
+enum { RUN_COMMAND_LIMIT = 260, RUN_COMMAND_CAPACITY = RUN_COMMAND_LIMIT + 1 };
+
+static bool windows_startup_disabled(void) {
+    BYTE approval[12];
+    DWORD size = sizeof(approval);
+    if (RegGetValueW(HKEY_CURRENT_USER, STARTUP_APPROVED_RUN, RUN_VAL_NAME,
+                     RRF_RT_REG_BINARY, NULL, approval, &size) != ERROR_SUCCESS ||
+        size != sizeof(approval)) return false;
+    DWORD state;
+    memcpy(&state, approval, sizeof(state));
+    return state == 3 || state == 7;
+}
+
+static bool read_startup_command(wchar_t command[RUN_COMMAND_CAPACITY]) {
+    command[0] = L'\0';
+    DWORD bytes = RUN_COMMAND_CAPACITY * sizeof(wchar_t);
+    LONG result = RegGetValueW(HKEY_CURRENT_USER, RUN_REG_KEY, RUN_VAL_NAME,
+                               RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_ZEROONFAILURE,
+                               NULL, command, &bytes);
+    return result == ERROR_SUCCESS || result == ERROR_MORE_DATA || result == ERROR_UNSUPPORTED_TYPE;
+}
+
+static bool startup_target(const wchar_t *command, wchar_t *path, size_t cap) {
+    if (!*command) return false;
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(command, &argc);
+    if (!argv) return false;
+    bool found = argc > 0 && wcslen(argv[0]) < cap;
+    if (found) {
+        DWORD attrs = GetFileAttributesW(argv[0]);
+        found = attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+        if (found) wcscpy(path, argv[0]);
     }
-    DWORD type = 0, sz = 0;
-    LONG rc = RegQueryValueExW(hKey, RUN_VAL_NAME, NULL, &type, NULL, &sz);
-    RegCloseKey(hKey);
-    return (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && sz > sizeof(wchar_t));
+    LocalFree(argv);
+    return found;
+}
+
+static bool write_startup_command(const wchar_t *command) {
+    HKEY key = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_REG_KEY, 0, NULL, 0, KEY_SET_VALUE,
+                        NULL, &key, NULL) != ERROR_SUCCESS) return false;
+    LONG result = RegSetValueExW(key, RUN_VAL_NAME, 0, REG_SZ, (const BYTE *)command,
+                                 (DWORD)((wcslen(command) + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
+}
+
+static bool format_startup_command(const wchar_t *exe, wchar_t command[RUN_COMMAND_CAPACITY]) {
+    int len = _snwprintf(command, RUN_COMMAND_CAPACITY, L"\"%ls\" --autostart", exe);
+    if (len > 0 && len <= RUN_COMMAND_LIMIT) return true;
+    /* A longer portable path may fit Windows' Run limit without the optional flag. */
+    len = _snwprintf(command, RUN_COMMAND_CAPACITY, L"\"%ls\"", exe);
+    return len > 0 && len <= RUN_COMMAND_LIMIT;
+}
+
+AutostartState config_autostart_state(void) {
+    wchar_t command[RUN_COMMAND_CAPACITY];
+    if (!read_startup_command(command)) return AUTOSTART_OFF;
+    if (windows_startup_disabled()) return AUTOSTART_WINDOWS_DISABLED;
+    wchar_t registered[RUN_COMMAND_CAPACITY], exe[MAX_PATH * 2];
+    if (startup_target(command, registered, ARRAYSIZE(registered)) &&
+        get_exe_path_w(exe, ARRAYSIZE(exe)) && _wcsicmp(registered, exe) == 0) return AUTOSTART_ENABLED;
+    return AUTOSTART_OFF;
+}
+
+bool config_is_autostart_enabled(void) {
+    return config_autostart_state() == AUTOSTART_ENABLED;
 }
 
 bool config_set_autostart(bool enable) {
-    HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_KEY, 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return false;
+    if (!enable) {
+        LONG result = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_REG_KEY, RUN_VAL_NAME);
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
     }
-    LONG rc;
-    if (enable) {
-        wchar_t exe[MAX_PATH * 2] = {0};
-        if (!get_exe_path_w(exe, MAX_PATH * 2)) {
-            RegCloseKey(hKey);
-            return false;
-        }
-        wchar_t cmd[MAX_PATH * 2 + 16];
-        _snwprintf(cmd, MAX_PATH * 2 + 16, L"\"%ls\"", exe);
-        cmd[MAX_PATH * 2 + 15] = L'\0';
-        rc = RegSetValueExW(hKey, RUN_VAL_NAME, 0, REG_SZ,
-                            (const BYTE *)cmd, (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
-    } else {
-        rc = RegDeleteValueW(hKey, RUN_VAL_NAME);
-        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
-    }
-    RegCloseKey(hKey);
-    return rc == ERROR_SUCCESS;
+    wchar_t exe[MAX_PATH * 2] = {0};
+    wchar_t command[RUN_COMMAND_CAPACITY];
+    return get_exe_path_w(exe, ARRAYSIZE(exe)) &&
+           format_startup_command(exe, command) && write_startup_command(command);
 }
 
 void config_sync_autostart_path(void) {
-    if (!config_is_autostart_enabled()) return;
-    wchar_t exe[MAX_PATH * 2] = {0};
-    if (!get_exe_path_w(exe, MAX_PATH * 2)) return;
-    wchar_t desired[MAX_PATH * 2 + 16];
-    _snwprintf(desired, MAX_PATH * 2 + 16, L"\"%ls\"", exe);
-    desired[MAX_PATH * 2 + 15] = L'\0';
-
-    HKEY hKey = NULL;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_REG_KEY, 0, KEY_READ | KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return;
-    }
-    wchar_t existing[MAX_PATH * 2 + 64] = {0};
-    DWORD sz = (DWORD)(sizeof(existing) - sizeof(wchar_t)), type = 0;
-    if (RegQueryValueExW(hKey, RUN_VAL_NAME, NULL, &type, (BYTE *)existing, &sz) == ERROR_SUCCESS &&
-        (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        existing[(MAX_PATH * 2 + 64) - 1] = L'\0';
-        if (_wcsicmp(existing, desired) != 0) {
-            RegSetValueExW(hKey, RUN_VAL_NAME, 0, REG_SZ,
-                           (const BYTE *)desired, (DWORD)((wcslen(desired) + 1) * sizeof(wchar_t)));
-        }
-    }
-    RegCloseKey(hKey);
+    wchar_t current[RUN_COMMAND_CAPACITY], desired[RUN_COMMAND_CAPACITY];
+    wchar_t exe[MAX_PATH * 2], registered[RUN_COMMAND_CAPACITY];
+    if (!read_startup_command(current) || windows_startup_disabled() ||
+        !get_exe_path_w(exe, ARRAYSIZE(exe)) || !format_startup_command(exe, desired)) return;
+    if (startup_target(current, registered, ARRAYSIZE(registered)) && _wcsicmp(registered, exe) != 0) return;
+    if (_wcsicmp(current, desired) != 0) write_startup_command(desired);
 }

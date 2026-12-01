@@ -14,10 +14,10 @@
 #include <time.h>
 #include <wchar.h>
 #include "deepseek_budget.h"
+#include "language.h"
 
 #define APP_NAME_W        L"QuotaDock"
-#define APP_TITLE_W       L"QuotaDock - 订阅配额浮窗"
-#define APP_VERSION_W     L"1.1.4"
+#define APP_VERSION_W     L"1.1.5"
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160
@@ -125,6 +125,7 @@ typedef struct {
     int  card_hide_ms;        /* 100..60000 ms to auto-hide detail card after leave (default 500) */
     int  opacity;             /* 180..255 (default 246) */
     int  refresh_secs;        /* Auto refresh interval in seconds (default 120) */
+    UiLanguage language;
     bool visible[PROV_COUNT]; /* Per-provider visibility toggle */
     int  ring_scale_pct;      /* 100 = default (38px ring), 85 / 100 / 120 */
     DeepSeekBudgetSettings deepseek_budget;
@@ -156,7 +157,7 @@ static inline const wchar_t *provider_ini_key(ProviderId id) {
 static inline const wchar_t *provider_short_name(ProviderId id) {
     switch (id) {
         case PROV_CODEX:       return L"Codex";
-        case PROV_ANTIGRAVITY: return L"反重力";
+        case PROV_ANTIGRAVITY: return L"Antigravity";
         case PROV_CLAUDE:      return L"Claude";
         case PROV_COPILOT:     return L"Copilot";
         case PROV_DEEPSEEK:    return L"DeepSeek";
@@ -172,7 +173,7 @@ static inline const wchar_t *provider_short_name(ProviderId id) {
 static inline const wchar_t *provider_card_title(ProviderId id) {
     switch (id) {
         case PROV_CODEX:       return L"Codex";
-        case PROV_ANTIGRAVITY: return L"反重力 · Antigravity";
+        case PROV_ANTIGRAVITY: return L"Antigravity";
         case PROV_CLAUDE:      return L"Claude";
         case PROV_COPILOT:     return L"GitHub Copilot";
         case PROV_DEEPSEEK:    return L"DeepSeek";
@@ -188,10 +189,10 @@ static inline const wchar_t *provider_card_title(ProviderId id) {
 static inline const wchar_t *provider_menu_label(ProviderId id) {
     switch (id) {
         case PROV_CODEX:       return L"Codex (OpenAI)";
-        case PROV_ANTIGRAVITY: return L"反重力 (Antigravity)";
+        case PROV_ANTIGRAVITY: return L"Antigravity";
         case PROV_CLAUDE:      return L"Claude (Anthropic)";
         case PROV_COPILOT:     return L"GitHub Copilot";
-        case PROV_DEEPSEEK:    return L"DeepSeek (余额)";
+        case PROV_DEEPSEEK:    return ui_text(L"DeepSeek (余额)", L"DeepSeek (balance)");
         case PROV_GROK:        return L"Grok (xAI)";
         case PROV_CURSOR:      return L"Cursor";
         case PROV_OPENCODE:    return L"OpenCode Go";

@@ -1,4 +1,5 @@
 #include "util.h"
+#include "language.h"
 #include <wincred.h>
 #include <wincrypt.h>
 #include <stdlib.h>
@@ -383,12 +384,12 @@ void format_reset_countdown(double resets_at, double now_secs, wchar_t *out, siz
     if (resets_at <= 0.0) return;
     double diff = resets_at - now_secs;
     if (!isfinite(diff) || diff <= 0.0) {
-        _snwprintf(out, cap, L"即将重置");
+        _snwprintf(out, cap, ui_text(L"即将重置", L"Soon"));
         out[cap - 1] = L'\0';
         return;
     }
     if (diff > 365.0 * 86400.0 * 10.0) {
-        wcsncpy(out, L"长期有效", cap - 1);
+        wcsncpy(out, ui_text(L"长期有效", L"Long-term"), cap - 1);
         out[cap - 1] = L'\0';
         return;
     }
@@ -397,13 +398,13 @@ void format_reset_countdown(double resets_at, double now_secs, wchar_t *out, siz
     int64_t hours = (total_mins % 1440) / 60;
     int64_t mins = total_mins % 60;
     if (days > 0) {
-        if (hours > 0) _snwprintf(out, cap, L"%lld天%lld时", (long long)days, (long long)hours);
-        else           _snwprintf(out, cap, L"%lld天", (long long)days);
+        if (hours > 0) _snwprintf(out, cap, ui_text(L"%lld天%lld时", L"%lldd %lldh"), (long long)days, (long long)hours);
+        else           _snwprintf(out, cap, ui_text(L"%lld天", L"%lldd"), (long long)days);
     } else if (hours > 0) {
-        if (mins > 0)  _snwprintf(out, cap, L"%lld时%lld分", (long long)hours, (long long)mins);
-        else           _snwprintf(out, cap, L"%lld小时", (long long)hours);
+        if (mins > 0)  _snwprintf(out, cap, ui_text(L"%lld时%lld分", L"%lldh %lldm"), (long long)hours, (long long)mins);
+        else           _snwprintf(out, cap, ui_text(L"%lld小时", L"%lldh"), (long long)hours);
     } else {
-        _snwprintf(out, cap, L"%lld分钟", (long long)(mins > 0 ? mins : 1));
+        _snwprintf(out, cap, ui_text(L"%lld分钟", L"%lldm"), (long long)(mins > 0 ? mins : 1));
     }
     out[cap - 1] = L'\0';
 }

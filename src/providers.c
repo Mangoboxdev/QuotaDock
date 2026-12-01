@@ -1127,11 +1127,11 @@ void providers_fetch_antigravity(ProviderQuota *out, bool force) {
     bool known_login = login.has_credentials || local.antigravity_account_id || previous_hub_unreachable;
     *out = (ProviderQuota){.id = PROV_ANTIGRAVITY, .http_status = cloud.http_status,
                           .state = known_login ? STATE_ERROR : STATE_NO_AUTH};
-    const wchar_t *message = L"未检测到反重力登录或运行中的客户端";
+    const wchar_t *message = L"未检测到 Antigravity 登录或运行中的客户端";
     if (expired || cloud.http_status == 401 || cloud.http_status == 403) {
-        message = L"反重力登录不可用，请打开客户端后刷新";
+        message = L"Antigravity 登录不可用，请打开客户端后刷新";
     } else if (known_login) {
-        message = L"暂时无法读取反重力额度";
+        message = L"暂时无法读取 Antigravity 额度";
     }
     wcsncpy(out->status_msg, message, MAX_STATUS_LEN - 1);
     out->status_msg[MAX_STATUS_LEN - 1] = L'\0';
