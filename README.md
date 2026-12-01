@@ -4,25 +4,35 @@
 [![Latest Release](https://img.shields.io/github/v/release/Mangoboxdev/QuotaDock)](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-面向 Windows 的纯 **C11** 轻量便携版 AI 订阅额度桌面浮窗，支持 **10 大主流 AI 编程订阅/余额平台**（Codex、Antigravity、Claude、GitHub Copilot、DeepSeek、Grok、Cursor、OpenCode Go、Kimi Code、MiniMax Code），内置并发拉取、1% 精度匀速建议剩余线白点、自动隐藏不可用项、四边磁吸、贴边自动收起与开机自启。
+QuotaDock 是一款 Windows 便携额度浮窗。可以集中查看 Codex、Antigravity、Claude、GitHub Copilot 等 10 个平台的剩余额度和重置时间，也能跟踪 DeepSeek 余额与日／周预算。界面支持简体中文和 English。
 
 <p align="center">
-  <img src="docs/preview_dock_dark.png" alt="Dark vertical dock" height="320" />
+  <img src="docs/preview-v1.1.5-dock-vertical.png" alt="深色竖排浮窗，DeepSeek 表盘下方显示整数余额" width="71" />
   &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/preview_card_dark.png" alt="Two-column overview card" height="320" />
+  <img src="docs/preview-v1.1.5-overview-zh.png" alt="简体中文双列总览，含 Antigravity 分组额度和 DeepSeek 预算条" width="670" />
+</p>
+<p align="center"><sub>v1.1.5 简体中文界面，图中为示例额度</sub></p>
+
+<details>
+<summary>查看英文面板和浅色横排浮窗</summary>
+
+<p align="center">
+  <img src="docs/preview-v1.1.5-overview-en.png" alt="English quota overview with Antigravity and DeepSeek daily budget" width="400" />
 </p>
 <p align="center">
-  <img src="docs/preview_dock_light_h.png" alt="Light horizontal dock" height="68" />
+  <img src="docs/preview-v1.1.5-dock-horizontal.png" alt="浅色横排浮窗" width="600" />
 </p>
+</details>
 
 ## 核心特性
 
 - 单文件 `QuotaDock.exe` 使用 C11、Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager` 和系统内置 `winsqlite3.dll`。
-- **10 大平台多线程并发拉取**。右键菜单支持逐项勾选订阅。默认开启「自动隐藏不可用项」，读取成功后自动显示对应订阅。
+- **并行读取与自动隐藏**。首次加载时，各平台一读到额度就显示。未登录或读取失败的项目默认从浮窗和详情隐藏，恢复后重新显示。可在右键菜单逐项勾选订阅。
 - **额度仪表和 1% 精度建议用量白点**
   - 双周期使用上下双弧。100° 上弧显示短周期或 Cursor Auto 池，208° 下弧显示长周期或 Cursor API 池。
   - 单周期和余额使用 270° 油量仪表，左下 0%，经顶部到右下 100%。
   - **订阅额度颜色**按剩余比例显示。绿色 `≥ 30%`，橙色 `10%–29%`，红色 `< 10%`。
+  - Antigravity 使用官方图标，分组显示 Gemini 与 Claude / GPT 的 5 小时和每周额度。
   - DeepSeek 表盘下沿显示整数余额，彩弧以本机记录的最高余额为满格。详情用额度条显示余额和剩余预算，金额精确到分。
   - 总览显示 5 个及以上平台时自动使用双列。浮窗和总览随显示器工作区调整大小。
 - **四边实时磁吸 & 贴边自动收起**：
@@ -30,11 +40,13 @@
   - 支持在菜单中预设或**弹窗自定义秒数**：
     - **浮窗贴边自动收起**：鼠标移开设定秒数后通过 150ms 缓动动画缩成带各平台状态小点的极简贴边细条，鼠标贴边即刻滑出。
     - **详情卡片自动隐藏**：鼠标移开三个点 / 圆环 / 卡片后按自定义秒数自动隐藏（默认 `0.5 秒`）。
-- **便携免安装和开机自启**。设置保存在 `QuotaDock.ini`。自启登记在当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，登录 Windows 后启动。登记的路径失效时，手动运行新位置的程序可修复。
+- **便携免安装和开机自启**。设置保存在同目录的 `QuotaDock.ini`。右键开启「开机自动启动」，程序会在登录 Windows 后启动。如果菜单显示「Windows 已禁用」，点击即可进入系统的启动应用设置。移动便携目录后，手动运行程序可修复失效的自启路径。
 
 ## 下载与使用
 
-前往 [**Releases 页面**](https://github.com/Mangoboxdev/QuotaDock/releases/latest) 下载 `QuotaDock-Portable-win64.zip`（或直接下载单文件 `QuotaDock.exe`），解压后双击运行即可。
+解压便携包后双击 `QuotaDock.exe`。也可直接使用单文件 EXE。更新时可以继续使用原目录中的 `QuotaDock.ini`。
+
+[下载 Windows 便携包 ZIP](https://github.com/Mangoboxdev/QuotaDock/releases/latest/download/QuotaDock-Portable-win64.zip) · [下载单文件 EXE](https://github.com/Mangoboxdev/QuotaDock/releases/latest/download/QuotaDock.exe) · [查看版本说明](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
 
 ### 交互说明
 
