@@ -8,8 +8,7 @@
    Supports M/m, L/l, H/h, V/v, C/c, S/s, Q/q, T/t, A/a, Z/z. */
 GpPath *svg_path_create(const char *d, INT fill_mode);
 
-/* Draw one of the three provider brand logos (exact OpenBot SVG vectors) centered inside (x, y, size, size). */
-void svg_logos_init(void);
+/* Draw cached provider logos centered at (cx, cy), and free their paths before GDI+ shutdown. */
 void svg_logos_shutdown(void);
 void svg_draw_provider_logo(GpGraphics *g, ProviderId id, REAL cx, REAL cy, REAL size, ARGB color);
 

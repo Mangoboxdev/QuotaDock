@@ -362,10 +362,11 @@ int main(void) {
         GpPath *p1 = svg_path_create("M0 0 L10 -a L-. + - Q1 2 !@# A5 5 0 2 2 10 10 Z", FillModeWinding);
         CHECK(p1 != NULL);
         GdipDeletePath(p1);
-        svg_logos_init();
         AppConfig cfg;
         config_init_defaults(&cfg);
         QuotaSnapshot snap = {0};
+        snap.providers[PROV_CODEX].state = STATE_OK;
+        snap.providers[PROV_CODEX].primary.valid = true;
         wchar_t exe[MAX_PATH * 2];
         CHECK(get_exe_path_w(exe, MAX_PATH * 2));
         CHECK(!render_save_preview_pngs(&cfg, &snap, exe));

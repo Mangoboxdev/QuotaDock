@@ -258,6 +258,20 @@ typedef struct {
     bool force;
 } FetchTaskArgs;
 
+/* Called with g_app.cs held. */
+static void post_quota_ready(void) {
+    if (g_app.hwnd_dock && InterlockedCompareExchange(&g_app.exiting, 0, 0) == 0) {
+        PostMessageW(g_app.hwnd_dock, WM_APP_QUOTA_READY, 0, 0);
+    }
+}
+
+static void publish_startup_quota(ProviderId id, const ProviderQuota *quota) {
+    EnterCriticalSection(&g_app.cs);
+    g_app.snap.providers[id] = *quota;
+    post_quota_ready();
+    LeaveCriticalSection(&g_app.cs);
+}
+
 static DWORD WINAPI fetch_worker_proc(LPVOID param) {
     FetchTaskArgs *args = (FetchTaskArgs *)param;
     bool force = args ? args->force : false;
@@ -273,7 +287,8 @@ static DWORD WINAPI fetch_worker_proc(LPVOID param) {
     local_copy = g_app.snap;
     LeaveCriticalSection(&g_app.cs);
 
-    providers_fetch_all_cancellable(&local_copy, force, &g_app.exiting);
+    ProviderReadyFn on_ready = local_copy.last_refresh_all == 0 ? publish_startup_quota : NULL;
+    providers_fetch_all_cancellable(&local_copy, force, &g_app.exiting, on_ready);
 
     if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
         InterlockedExchange(&g_app.fetch_running, 0);
@@ -283,13 +298,9 @@ static DWORD WINAPI fetch_worker_proc(LPVOID param) {
     EnterCriticalSection(&g_app.cs);
     g_app.snap = local_copy;
     g_app.snap.is_refreshing = false;
-    LeaveCriticalSection(&g_app.cs);
-
     InterlockedExchange(&g_app.fetch_running, 0);
-    HWND dock = g_app.hwnd_dock;
-    if (dock && InterlockedCompareExchange(&g_app.exiting, 0, 0) == 0) {
-        PostMessageW(dock, WM_APP_QUOTA_READY, 0, 0);
-    }
+    post_quota_ready();
+    LeaveCriticalSection(&g_app.cs);
     return 0;
 }
 
@@ -1999,7 +2010,9 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyWindow(g_app.hwnd_card);
                 g_app.hwnd_card = NULL;
             }
+            EnterCriticalSection(&g_app.cs);
             g_app.hwnd_dock = NULL;
+            LeaveCriticalSection(&g_app.cs);
             PostQuitMessage(0);
             return 0;
     }
@@ -2106,7 +2119,6 @@ static int run_cli_mode(int argc, LPWSTR *argv) {
         GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
         bool saved = false;
         if (GdiplusStartup(&token, &gsi, NULL) == GDIP_OK) {
-            svg_logos_init();
             CreateDirectoryW(preview_dir, NULL);
             saved = render_save_preview_pngs(&cfg, &snap, preview_dir);
             svg_logos_shutdown();
@@ -2181,7 +2193,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
         if (hmutex) CloseHandle(hmutex);
         return 1;
     }
-    svg_logos_init();
 
     g_app.hicon_app = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
@@ -2233,10 +2244,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
 
     apply_dock_geometry(false, 0);
     ShowWindow(g_app.hwnd_dock, SW_SHOWNOACTIVATE);
-    tray_add_or_update(true);
-
-    /* Start immediate background quota fetch + periodic timers */
     trigger_async_fetch(true);
+    tray_add_or_update(true);
     reset_refresh_timer();
     SetTimer(g_app.hwnd_dock, TIMER_CLOCK_REDRAW, 5000, NULL);
     SetTimer(g_app.hwnd_dock, TIMER_EDGE_GUARD, 100, NULL);

@@ -3400,6 +3400,7 @@ typedef struct {
     ProviderId     id;
     bool           force;
     volatile LONG *cancel_flag;
+    ProviderReadyFn on_ready;
 } ProviderJob;
 
 static DWORD WINAPI provider_job_proc(LPVOID param) {
@@ -3420,10 +3421,15 @@ static DWORD WINAPI provider_job_proc(LPVOID param) {
         case PROV_MINIMAX:     providers_fetch_minimax(job->pq, job->force); break;
         default: break;
     }
+    if (job->on_ready && job->pq->state == STATE_OK &&
+        (!job->cancel_flag || InterlockedCompareExchange(job->cancel_flag, 0, 0) == 0)) {
+        job->on_ready(job->id, job->pq);
+    }
     return 0;
 }
 
-void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile LONG *cancel_flag) {
+void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile LONG *cancel_flag,
+                                     ProviderReadyFn on_ready) {
     if (!snap) return;
     time_t prev_ts[PROV_COUNT];
     for (int i = 0; i < PROV_COUNT; i++) prev_ts[i] = snap->providers[i].last_updated;
@@ -3437,6 +3443,7 @@ void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile L
         jobs[i].id = (ProviderId)i;
         jobs[i].force = force;
         jobs[i].cancel_flag = cancel_flag;
+        jobs[i].on_ready = on_ready;
         HANDLE th = CreateThread(NULL, 0, provider_job_proc, &jobs[i], 0, NULL);
         if (th) {
             threads[tcount++] = th;
@@ -3463,5 +3470,5 @@ void providers_fetch_all_cancellable(QuotaSnapshot *snap, bool force, volatile L
 }
 
 void providers_fetch_all(QuotaSnapshot *snap, bool force) {
-    providers_fetch_all_cancellable(snap, force, NULL);
+    providers_fetch_all_cancellable(snap, force, NULL, NULL);
 }

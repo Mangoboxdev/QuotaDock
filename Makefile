@@ -1,6 +1,6 @@
 CC      = gcc
 WINDRES = windres
-CFLAGS  = -std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 $(EXTRA_CFLAGS)
+CFLAGS  = -std=c11 -Os -Wall -Wextra -Wno-unused-parameter -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -finput-charset=UTF-8 -fexec-charset=UTF-8 $(EXTRA_CFLAGS)
 LDFLAGS = -mwindows -municode -static-libgcc -s
 LIBS    = -luser32 -lgdi32 -lgdiplus -lwinhttp -ladvapi32 -lshell32 -lcrypt32 -lole32 -lm
 
