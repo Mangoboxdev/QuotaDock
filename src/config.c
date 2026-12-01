@@ -29,7 +29,7 @@ void config_init_defaults(AppConfig *cfg) {
     cfg->show_pace_dots = true;    /* White recommended-usage dot */
     cfg->lock_position = false;
     cfg->snap_edges = true;
-    cfg->hide_unauth = true;       /* Auto-hide unauthenticated providers so the pill stays compact */
+    cfg->hide_unavailable = true;
     cfg->edge_hide_ms = 0;         /* 0 = always expanded; user can enable & customize */
     cfg->card_hide_ms = 500;       /* 0.5s default popup card auto-hide delay */
     cfg->opacity = 246;
@@ -123,7 +123,8 @@ void config_load(AppConfig *cfg) {
     cfg->show_pace_dots = GetPrivateProfileIntW(L"Window", L"ShowPaceDots", cfg->show_pace_dots ? 1 : 0, ini) != 0;
     cfg->lock_position  = GetPrivateProfileIntW(L"Window", L"LockPosition", cfg->lock_position ? 1 : 0, ini) != 0;
     cfg->snap_edges     = GetPrivateProfileIntW(L"Window", L"SnapEdges", cfg->snap_edges ? 1 : 0, ini) != 0;
-    cfg->hide_unauth    = GetPrivateProfileIntW(L"Window", L"HideUnauth", cfg->hide_unauth ? 1 : 0, ini) != 0;
+    /* Keep the INI key used by earlier builds. */
+    cfg->hide_unavailable = GetPrivateProfileIntW(L"Window", L"HideUnauth", cfg->hide_unavailable ? 1 : 0, ini) != 0;
     cfg->edge_hide_ms   = (int)GetPrivateProfileIntW(L"Window", L"EdgeHideMs", cfg->edge_hide_ms, ini);
     cfg->card_hide_ms   = (int)GetPrivateProfileIntW(L"Window", L"CardHideMs", cfg->card_hide_ms, ini);
     cfg->opacity        = (int)GetPrivateProfileIntW(L"Window", L"Opacity", cfg->opacity, ini);
@@ -194,7 +195,7 @@ void config_save(const AppConfig *cfg) {
     write_int_ini(L"Window", L"ShowPaceDots", cfg->show_pace_dots ? 1 : 0, ini);
     write_int_ini(L"Window", L"LockPosition", cfg->lock_position ? 1 : 0, ini);
     write_int_ini(L"Window", L"SnapEdges", cfg->snap_edges ? 1 : 0, ini);
-    write_int_ini(L"Window", L"HideUnauth", cfg->hide_unauth ? 1 : 0, ini);
+    write_int_ini(L"Window", L"HideUnauth", cfg->hide_unavailable ? 1 : 0, ini);
     write_int_ini(L"Window", L"EdgeHideMs", cfg->edge_hide_ms, ini);
     write_int_ini(L"Window", L"CardHideMs", cfg->card_hide_ms, ini);
     write_int_ini(L"Window", L"Opacity", cfg->opacity, ini);

@@ -183,7 +183,10 @@ void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UI
 
     const int pad = 9, grip = 16, cell = 42, gap = 5, tail = 8, broad = 52;
     const bool horizontal = cfg->horizontal;
-    int pill_len = grip + out->visible_count * cell + (out->visible_count - 1) * gap + tail;
+    int pill_len = grip;
+    if (out->visible_count > 0) {
+        pill_len += out->visible_count * cell + (out->visible_count - 1) * gap + tail;
+    }
     int width = (horizontal ? pill_len : broad) + pad * 2;
     int height = (horizontal ? broad : pill_len) + pad * 2;
     REAL dpi_scale = (dpi > 0) ? (REAL)dpi / 96.0f : 1.0f;
@@ -401,6 +404,7 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
     /* Draw each provider's single dial or split top/bottom arcs. */
     for (int i = 0; i < layout->visible_count; i++) {
         ProviderId pid = layout->order[i];
+        if (!quota_provider_is_shown(cfg, snap, pid)) continue;
         const ProviderQuota *pq = &snap->providers[pid];
         RECT rc = layout->ring_rects[i];
         REAL cx = (rc.left + rc.right) * 0.5f + shift_x;
@@ -528,7 +532,6 @@ void render_dock_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot 
 
 void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int *out_w, int *out_h) {
     REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
-    if (visible_count < 1) visible_count = 1;
     int thin = (int)lroundf(14.0f * s);
     REAL base_span = 62.0f;
     REAL need_span = (REAL)visible_count * 8.5f + 22.0f;
@@ -567,7 +570,7 @@ static void draw_collapsed_tab_contents(GpGraphics *g, const AppConfig *cfg, con
     GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
     GdipSetCompositingQuality(g, CompositingQualityHighQuality);
 
-    int cnt = (layout && layout->visible_count > 0) ? layout->visible_count : 1;
+    int cnt = layout ? layout->visible_count : 0;
     REAL thick = 6.0f * s;
     REAL min_len = 50.0f * s;
     REAL need_len = ((REAL)cnt * 8.5f + 12.0f) * s;
@@ -599,10 +602,11 @@ static void draw_collapsed_tab_contents(GpGraphics *g, const AppConfig *cfg, con
     REAL mcy   = py + ph * 0.5f;
     double now_secs = now_unix_secs();
     for (int i = 0; i < cnt; i++) {
+        ProviderId pid = layout->order[i];
+        if (!quota_provider_is_shown(cfg, snap, pid)) continue;
         REAL off = ((REAL)i - (REAL)(cnt - 1) * 0.5f) * step;
         REAL dx = horiz ? (mcx + off) : mcx;
         REAL dy = horiz ? mcy : (mcy + off);
-        ProviderId pid = (layout && i < layout->visible_count) ? layout->order[i] : PROV_CODEX;
         ARGB dc = provider_worst_tone_color(&pal, &snap->providers[pid], now_secs);
         GpSolidFill *br = NULL;
         if (GdipCreateSolidFill(dc, &br) == GDIP_OK) {
@@ -658,6 +662,7 @@ void render_collapsed_dock_to_window(HWND hwnd, const AppConfig *cfg, const Quot
 static int collect_card_providers(const AppConfig *cfg, const QuotaSnapshot *snap,
                                   int focus_provider, ProviderId out[PROV_COUNT]) {
     if (focus_provider >= 0 && focus_provider < PROV_COUNT) {
+        if (!quota_provider_is_shown(cfg, snap, (ProviderId)focus_provider)) return 0;
         out[0] = (ProviderId)focus_provider;
         return 1;
     }
@@ -737,7 +742,8 @@ void render_calc_card_layout(const AppConfig *cfg, const QuotaSnapshot *snap,
             if (i + 1 < count) inner_h_1x += 12; /* gap + subtle divider */
         }
     }
-    inner_h_1x += 8 + 22 + 10; /* divider + legend footer + bottom pad */
+    inner_h_1x += 22 + 10; /* body message or legend, plus bottom pad */
+    if (count > 0) inner_h_1x += 8; /* divider above the legend */
 
     s = fit_layout_scale(s, card_w_1x + shadow_pad * 2, inner_h_1x + shadow_pad * 2, available);
     out->scale = s;
@@ -1074,6 +1080,11 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
     /* ---- Provider Sections ---- */
     ProviderId list[PROV_COUNT];
     int count = collect_card_providers(cfg, snap, focus_provider, list);
+    if (count == 0) {
+        draw_text_aligned(g, ui_text(L"暂无可用订阅", L"No subscriptions available"), font_sm,
+                          ix, y, iw, 22.0f * s, pal.text_muted, StringAlignmentNear);
+        goto free_fonts;
+    }
     bool two_col = (focus_provider < 0 && count >= 5);
 
     if (two_col) {
@@ -1185,6 +1196,7 @@ static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
                           pal.text_muted, StringAlignmentNear);
     }
 
+free_fonts:
     if (font_title)   GdipDeleteFont(font_title);
     if (font_prov)    GdipDeleteFont(font_prov);
     if (font_sm)      GdipDeleteFont(font_sm);

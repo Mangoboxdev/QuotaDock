@@ -52,7 +52,7 @@ enum {
     CMD_CARD_HIDE_3S,
     CMD_CARD_HIDE_5S,
     CMD_CARD_HIDE_CUSTOM,
-    CMD_TOGGLE_HIDE_UNAUTH,
+    CMD_TOGGLE_HIDE_UNAVAILABLE,
     CMD_VIS_BASE = 1100, /* CMD_VIS_BASE + 0 .. PROV_COUNT - 1 */
     CMD_SCALE_85 = 1200,
     CMD_SCALE_100,
@@ -629,10 +629,26 @@ static void start_edge_expand(void) {
     }
 }
 
+static void hide_card(void) {
+    KillTimer(g_app.hwnd_dock, TIMER_HOVER_SHOW);
+    KillTimer(g_app.hwnd_dock, TIMER_CARD_GUARD);
+    g_app.card_visible = false;
+    g_app.card_from_grip = false;
+    g_app.card_leave_tick = 0;
+    g_app.card_grace_until = 0;
+    g_app.hover_card_refresh = false;
+    if (g_app.hwnd_card) ShowWindow(g_app.hwnd_card, SW_HIDE);
+}
+
 static void repaint_card(void) {
     if (!g_app.hwnd_card || !g_app.card_visible) return;
     QuotaSnapshot copy;
     snapshot_for_paint(&copy);
+    if (g_app.card_focus_prov >= 0 &&
+        !quota_provider_is_shown(&g_app.cfg, &copy, (ProviderId)g_app.card_focus_prov)) {
+        hide_card();
+        return;
+    }
 
     /* Position card smartly next to the dock without going off-screen */
     RECT drc;
@@ -708,23 +724,12 @@ static void show_card(int focus_prov, bool from_grip) {
     g_app.card_grace_until = 0;
     g_app.dock_leave_tick = 0;
     repaint_card();
-    SetTimer(g_app.hwnd_dock, TIMER_CARD_GUARD, 60, NULL);
+    if (g_app.card_visible) SetTimer(g_app.hwnd_dock, TIMER_CARD_GUARD, 60, NULL);
 }
 
 static void show_card_from_tray(void) {
     show_card(-1, false);
     g_app.card_grace_until = GetTickCount64() + 3000ULL;
-}
-
-static void hide_card(void) {
-    KillTimer(g_app.hwnd_dock, TIMER_HOVER_SHOW);
-    KillTimer(g_app.hwnd_dock, TIMER_CARD_GUARD);
-    g_app.card_visible = false;
-    g_app.card_from_grip = false;
-    g_app.card_leave_tick = 0;
-    g_app.card_grace_until = 0;
-    g_app.hover_card_refresh = false;
-    if (g_app.hwnd_card) ShowWindow(g_app.hwnd_card, SW_HIDE);
 }
 
 static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
@@ -1162,8 +1167,8 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     EnterCriticalSection(&g_app.cs);
     snap_menu = g_app.snap;
     LeaveCriticalSection(&g_app.cs);
-    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.hide_unauth ? MF_CHECKED : 0),
-                CMD_TOGGLE_HIDE_UNAUTH, ui_text(L"自动隐藏未登录项", L"Hide signed-out services"));
+    AppendMenuW(m_prov, MF_STRING | (g_app.cfg.hide_unavailable ? MF_CHECKED : 0),
+                CMD_TOGGLE_HIDE_UNAVAILABLE, ui_text(L"自动隐藏不可用项", L"Hide unavailable services"));
     AppendMenuW(m_prov, MF_SEPARATOR, 0, NULL);
     for (int i = 0; i < PROV_COUNT; i++) {
         wchar_t lbl[96];
@@ -1379,8 +1384,8 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             }
             break;
         }
-        case CMD_TOGGLE_HIDE_UNAUTH:
-            g_app.cfg.hide_unauth = !g_app.cfg.hide_unauth;
+        case CMD_TOGGLE_HIDE_UNAVAILABLE:
+            g_app.cfg.hide_unavailable = !g_app.cfg.hide_unavailable;
             need_save = need_relayout = true;
             break;
         case CMD_BUDGET_OFF:
@@ -1613,7 +1618,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_APP_QUOTA_READY: {
-            /* If hide_unauth changed the set of displayed icons, smoothly relayout while keeping edge dock */
+            /* A refresh may change which providers are available. */
             QuotaSnapshot snap_now;
             EnterCriticalSection(&g_app.cs);
             snap_now = g_app.snap;
@@ -1632,7 +1637,8 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             for (int i = 0; !order_changed && i < next_cnt; i++) {
                 if (next_order[i] != g_app.dock_layout.order[i]) order_changed = true;
             }
-            if (order_changed && !g_app.dragging) {
+            if (order_changed) {
+                g_app.hovered_slot = -1;
                 bool was_collapsed = g_app.dock_collapsed;
                 DockEdge saved_edge = g_app.collapsed_edge;
                 apply_dock_geometry(true, 0);

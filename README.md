@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Mangoboxdev/QuotaDock)](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-面向 Windows 的纯 **C11** 轻量便携版 AI 订阅额度桌面浮窗，支持 **10 大主流 AI 编程订阅/余额平台**（Codex、Antigravity、Claude、GitHub Copilot、DeepSeek、Grok、Cursor、OpenCode Go、Kimi Code、MiniMax Code），内置并发拉取、1% 精度匀速建议剩余线白点、自动隐藏未登录项、四边磁吸、贴边自动收起与开机自启。
+面向 Windows 的纯 **C11** 轻量便携版 AI 订阅额度桌面浮窗，支持 **10 大主流 AI 编程订阅/余额平台**（Codex、Antigravity、Claude、GitHub Copilot、DeepSeek、Grok、Cursor、OpenCode Go、Kimi Code、MiniMax Code），内置并发拉取、1% 精度匀速建议剩余线白点、自动隐藏不可用项、四边磁吸、贴边自动收起与开机自启。
 
 <p align="center">
   <img src="docs/preview_dock_dark.png" alt="Dark vertical dock" height="320" />
@@ -18,7 +18,7 @@
 ## 核心特性
 
 - 单文件 `QuotaDock.exe` 使用 C11、Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager` 和系统内置 `winsqlite3.dll`。
-- **10 大平台多线程并发拉取**：全部平台并行刷新（通常 2–3 秒完成），互不阻塞；支持右键菜单逐项勾选并默认开启「**自动隐藏未登录项**」，浮窗只显示你已接入的订阅。
+- **10 大平台多线程并发拉取**。右键菜单支持逐项勾选订阅。默认开启「自动隐藏不可用项」，读取成功后自动显示对应订阅。
 - **额度仪表和 1% 精度建议用量白点**
   - 双周期使用上下双弧。100° 上弧显示短周期或 Cursor Auto 池，208° 下弧显示长周期或 Cursor API 池。
   - 单周期和余额使用 270° 油量仪表，左下 0%，经顶部到右下 100%。
@@ -43,7 +43,7 @@
 - **切换界面语言**。右键浮窗或托盘图标，在「语言 / Language」中选择简体中文或 English。选择会在下次启动时恢复。
 - **单击圆环 / 托盘图标**：展开或收起全部订阅总览（点击卡片右上角刷新图标可立即刷新）。
 - **按住拖动**：自由移动浮窗位置，靠近屏幕四边自动实时磁吸并记忆坐标。
-- **右键浮窗 / 右键托盘图标**：切换竖排/横排、85%/100%/120% 尺寸、深浅主题、显示订阅项（含「自动隐藏未登录项」）、自动收起秒数、建议用量白点、始终置顶、锁定位置、边缘吸附、开机自启。
+- **右键浮窗 / 右键托盘图标**：切换竖排/横排、85%/100%/120% 尺寸、深浅主题、显示订阅项（含「自动隐藏不可用项」）、自动收起秒数、建议用量白点、始终置顶、锁定位置、边缘吸附、开机自启。
 
 ### DeepSeek 日预算和周预算
 

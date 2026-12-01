@@ -384,7 +384,7 @@ int main(void) {
         saved.visible[PROV_COPILOT] = true;
         saved.visible[PROV_DEEPSEEK] = true;
         saved.visible[PROV_MINIMAX] = true;
-        saved.hide_unauth = false;
+        saved.hide_unavailable = false;
         saved.edge_hide_ms = 3500;
         saved.card_hide_ms = 1200;
         saved.language = UI_LANGUAGE_ENGLISH;
@@ -400,7 +400,7 @@ int main(void) {
         CHECK(loaded.visible[PROV_COPILOT] == true);
         CHECK(loaded.visible[PROV_DEEPSEEK] == true);
         CHECK(loaded.visible[PROV_MINIMAX] == true);
-        CHECK(loaded.hide_unauth == false);
+        CHECK(loaded.hide_unavailable == false);
         CHECK(loaded.edge_hide_ms == 3500);
         CHECK(loaded.card_hide_ms == 1200);
 
@@ -456,11 +456,11 @@ int main(void) {
         CHECK(!claude.primary.valid && !claude.secondary.valid);
     }
 
-    /* 8. Dynamic shown-providers filtering with hide_unauth and non-empty fallback */
+    /* 8. Unavailable providers stay hidden in the dock and card until they recover. */
     {
         AppConfig cfg;
         config_init_defaults(&cfg);
-        CHECK(cfg.hide_unauth == true);
+        CHECK(cfg.hide_unavailable == true);
         CHECK(cfg.visible[PROV_MINIMAX] == false);
         CHECK(cfg.visible[PROV_COPILOT] == true);
         CHECK(cfg.visible[PROV_DEEPSEEK] == true);
@@ -469,18 +469,42 @@ int main(void) {
         memset(&snap, 0, sizeof(snap));
         for (int i = 0; i < PROV_COUNT; i++) snap.providers[i].state = STATE_NO_AUTH;
         snap.providers[PROV_CODEX].state = STATE_OK;
+        snap.providers[PROV_ANTIGRAVITY].state = STATE_ERROR;
         snap.providers[PROV_COPILOT].state = STATE_OK;
         snap.providers[PROV_DEEPSEEK].state = STATE_OK;
+        snap.providers[PROV_KIMI].state = STATE_LOADING;
+        snap.providers[PROV_MINIMAX].state = STATE_OK;
 
         ProviderId shown[PROV_COUNT];
         int cnt = quota_collect_shown_providers(&cfg, &snap, shown);
         CHECK(cnt == 3);
         CHECK(shown[0] == PROV_CODEX && shown[1] == PROV_COPILOT && shown[2] == PROV_DEEPSEEK);
 
-        /* If all providers are NO_AUTH, fallback shows all user-checked providers (never 0) */
-        for (int i = 0; i < PROV_COUNT; i++) snap.providers[i].state = STATE_NO_AUTH;
-        cnt = quota_collect_shown_providers(&cfg, &snap, shown);
-        CHECK(cnt == PROV_COUNT - 1); /* all except MiniMax */
+        const SIZE available = {1280, 800};
+        CardLayout filtered, selected, unavailable, empty;
+        render_calc_card_layout(&cfg, &snap, -1, 96, available, &filtered);
+        cfg.visible[PROV_ANTIGRAVITY] = false;
+        render_calc_card_layout(&cfg, &snap, -1, 96, available, &selected);
+        CHECK(filtered.height == selected.height && filtered.width == selected.width);
+        cfg.visible[PROV_ANTIGRAVITY] = true;
+        render_calc_card_layout(&cfg, &snap, PROV_ANTIGRAVITY, 96, available, &unavailable);
+
+        snap.providers[PROV_ANTIGRAVITY].state = STATE_OK;
+        CHECK(quota_collect_shown_providers(&cfg, &snap, shown) == 4);
+        CHECK(shown[1] == PROV_ANTIGRAVITY);
+
+        for (int i = 0; i < PROV_COUNT; i++) snap.providers[i].state = STATE_ERROR;
+        CHECK(quota_collect_shown_providers(&cfg, &snap, shown) == 0);
+        DockLayout dock;
+        render_calc_dock_layout(&cfg, &snap, 96, available, &dock);
+        CHECK(dock.visible_count == 0 && dock.width > 0 && dock.height > 0);
+        CHECK(dock.grip_rect.right < dock.width && dock.grip_rect.bottom < dock.height);
+        render_calc_card_layout(&cfg, &snap, -1, 96, available, &empty);
+        CHECK(empty.height == unavailable.height && empty.height < filtered.height);
+        CHECK(empty.refresh_btn_rect.right < empty.width && empty.refresh_btn_rect.bottom < empty.height);
+
+        cfg.hide_unavailable = false;
+        CHECK(quota_collect_shown_providers(&cfg, &snap, shown) == PROV_COUNT - 1);
     }
 
     /* 9. Keep the dock, full overview and refresh hit target inside a smaller work area at 200% DPI. */

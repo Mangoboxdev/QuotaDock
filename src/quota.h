@@ -120,7 +120,7 @@ typedef struct {
     bool show_pace_dots;      /* White recommended-usage pacing dots */
     bool lock_position;       /* Prevent accidental drag */
     bool snap_edges;          /* Magnetic screen-edge snap */
-    bool hide_unauth;         /* Auto-hide STATE_NO_AUTH providers on dock & overview card */
+    bool hide_unavailable;    /* Hide providers until they have usable quota */
     int  edge_hide_ms;        /* 0 = disabled; 500..300000 ms to auto-collapse docked pill */
     int  card_hide_ms;        /* 100..60000 ms to auto-hide detail card after leave (default 500) */
     int  opacity;             /* 180..255 (default 246) */
@@ -248,29 +248,18 @@ static inline void quota_merge_cached_group_windows(QuotaGroup *current, const Q
     }
 }
 
-/* Collect providers currently shown on the dock / overview card, respecting both per-provider
-   visibility toggles and optional hide_unauth filtering (never returning 0 items). */
+static inline bool quota_provider_is_shown(const AppConfig *cfg, const QuotaSnapshot *snap,
+                                           ProviderId id) {
+    return cfg->visible[id] &&
+           (!cfg->hide_unavailable || !snap || snap->providers[id].state == STATE_OK);
+}
+
+/* Shared visibility rules for the dock, details and tray tooltip. */
 static inline int quota_collect_shown_providers(const AppConfig *cfg, const QuotaSnapshot *snap,
                                                 ProviderId out[PROV_COUNT]) {
     int n = 0;
-    if (cfg) {
-        for (int i = 0; i < PROV_COUNT; i++) {
-            if (!cfg->visible[i]) continue;
-            if (cfg->hide_unauth && snap && snap->providers[i].state == STATE_NO_AUTH) continue;
-            out[n++] = (ProviderId)i;
-        }
-        /* Fallback 1: if hide_unauth hid everything, show all user-checked providers */
-        if (n == 0) {
-            for (int i = 0; i < PROV_COUNT; i++) {
-                if (cfg->visible[i]) out[n++] = (ProviderId)i;
-            }
-        }
-    }
-    /* Fallback 2: never return an empty dock */
-    if (n == 0) {
-        out[n++] = PROV_CODEX;
-        out[n++] = PROV_ANTIGRAVITY;
-        out[n++] = PROV_CLAUDE;
+    for (int i = 0; i < PROV_COUNT; i++) {
+        if (quota_provider_is_shown(cfg, snap, (ProviderId)i)) out[n++] = (ProviderId)i;
     }
     return n;
 }
