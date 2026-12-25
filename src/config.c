@@ -34,11 +34,13 @@ void config_init_defaults(AppConfig *cfg) {
     cfg->card_hide_ms = 500;       /* 0.5s default popup card auto-hide delay */
     cfg->opacity = 246;
     cfg->refresh_secs = 120;
+    cfg->smart_refresh = true;
     cfg->language = UI_LANGUAGE_CHINESE;
     for (int i = 0; i < PROV_COUNT; i++) {
         cfg->visible[i] = (i != PROV_MINIMAX); /* MiniMax defaults hidden until toggled on */
     }
-    cfg->ring_scale_pct = 100;
+    cfg->dock_scale_pct = DEFAULT_DOCK_SCALE_PCT;
+    cfg->card_scale_pct = DEFAULT_CARD_SCALE_PCT;
     cfg->deepseek_budget = (DeepSeekBudgetSettings){
         .mode = DEEPSEEK_BUDGET_DAILY,
         .limits = {{250, 5050}, {DEEPSEEK_BUDGET_UNSET, DEEPSEEK_BUDGET_UNSET}}
@@ -128,8 +130,18 @@ void config_load(AppConfig *cfg) {
     cfg->edge_hide_ms   = (int)GetPrivateProfileIntW(L"Window", L"EdgeHideMs", cfg->edge_hide_ms, ini);
     cfg->card_hide_ms   = (int)GetPrivateProfileIntW(L"Window", L"CardHideMs", cfg->card_hide_ms, ini);
     cfg->opacity        = (int)GetPrivateProfileIntW(L"Window", L"Opacity", cfg->opacity, ini);
-    cfg->ring_scale_pct = (int)GetPrivateProfileIntW(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
+    /* v1.2.1 used one scale. Its default 75% belongs to the popup only. */
+    int ring = read_signed_int_ini(L"Window", L"RingScalePct", DEFAULT_DOCK_SCALE_PCT, ini);
+    int card = read_signed_int_ini(L"Window", L"CardScalePct", 0, ini);
+    if (!card) {
+        int shared = read_signed_int_ini(L"Window", L"UiScalePct", 0, ini);
+        if (shared != 75) ring = valid_scale_or(shared, ring);
+    }
+    cfg->dock_scale_pct = valid_scale_or(ring, DEFAULT_DOCK_SCALE_PCT);
+    cfg->card_scale_pct = valid_scale_or(card, DEFAULT_CARD_SCALE_PCT);
     cfg->refresh_secs   = (int)GetPrivateProfileIntW(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
+    /* Migrate the old default while respecting manually chosen intervals. */
+    cfg->smart_refresh = GetPrivateProfileIntW(L"General", L"SmartRefresh", cfg->refresh_secs == 120, ini) != 0;
 
     wchar_t language[16];
     GetPrivateProfileStringW(L"General", L"Language", L"zh-CN", language, ARRAYSIZE(language), ini);
@@ -165,7 +177,6 @@ void config_load(AppConfig *cfg) {
     if (cfg->opacity > 255) cfg->opacity = 255;
     if (cfg->refresh_secs < 30) cfg->refresh_secs = 30;
     if (cfg->refresh_secs > 3600) cfg->refresh_secs = 3600;
-    if (cfg->ring_scale_pct < 80 || cfg->ring_scale_pct > 140) cfg->ring_scale_pct = 100;
 
     /* Ensure at least one provider is visible */
     if (vis_count == 0) {
@@ -199,8 +210,11 @@ void config_save(const AppConfig *cfg) {
     write_int_ini(L"Window", L"EdgeHideMs", cfg->edge_hide_ms, ini);
     write_int_ini(L"Window", L"CardHideMs", cfg->card_hide_ms, ini);
     write_int_ini(L"Window", L"Opacity", cfg->opacity, ini);
-    write_int_ini(L"Window", L"RingScalePct", cfg->ring_scale_pct, ini);
+    write_int_ini(L"Window", L"RingScalePct", cfg->dock_scale_pct, ini);
+    write_int_ini(L"Window", L"CardScalePct", cfg->card_scale_pct, ini);
+    WritePrivateProfileStringW(L"Window", L"UiScalePct", NULL, ini);
     write_int_ini(L"General", L"RefreshSecs", cfg->refresh_secs, ini);
+    write_int_ini(L"General", L"SmartRefresh", cfg->smart_refresh, ini);
     WritePrivateProfileStringW(L"General", L"Language",
                                cfg->language == UI_LANGUAGE_ENGLISH ? L"en-US" : L"zh-CN", ini);
 

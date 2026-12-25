@@ -2,6 +2,8 @@
 #include "gdiplus_c.h"
 #include "config.h"
 #include "providers.h"
+#include "refresh.h"
+#include "quota_cache.h"
 #include "render.h"
 #include "svg_path.h"
 #include "util.h"
@@ -28,6 +30,8 @@
 #define EDGE_ANIM_DURATION_MS 150.0f
 
 /* Context / Tray menu command IDs */
+static const int scale_presets[] = {75, 85, 100, 120};
+
 enum {
     CMD_REFRESH = 1001,
     CMD_TOGGLE_SHOW,
@@ -54,9 +58,10 @@ enum {
     CMD_CARD_HIDE_CUSTOM,
     CMD_TOGGLE_HIDE_UNAVAILABLE,
     CMD_VIS_BASE = 1100, /* CMD_VIS_BASE + 0 .. PROV_COUNT - 1 */
-    CMD_SCALE_85 = 1200,
-    CMD_SCALE_100,
-    CMD_SCALE_120,
+    CMD_DOCK_SCALE_FIRST = 1199,
+    CMD_DOCK_SCALE_LAST = CMD_DOCK_SCALE_FIRST + ARRAYSIZE(scale_presets) - 1,
+    CMD_CARD_SCALE_FIRST,
+    CMD_CARD_SCALE_LAST = CMD_CARD_SCALE_FIRST + ARRAYSIZE(scale_presets) - 1,
     CMD_INTERVAL_60,
     CMD_INTERVAL_120,
     CMD_INTERVAL_300,
@@ -70,8 +75,19 @@ enum {
     CMD_BUDGET_LIMIT_LAST = CMD_BUDGET_LIMIT_FIRST +
         DEEPSEEK_CURRENCY_COUNT * DEEPSEEK_BUDGET_PERIOD_COUNT - 1,
     CMD_LANGUAGE_CHINESE,
-    CMD_LANGUAGE_ENGLISH
+    CMD_LANGUAGE_ENGLISH,
+    CMD_INTERVAL_SMART
 };
+
+typedef struct {
+    HANDLE thread;
+    HWND target;
+    ProviderQuota result;
+    volatile LONG ready;
+    bool force;
+    bool discard;
+    time_t saved_at;
+} FetchTask;
 
 typedef struct {
     HINSTANCE     hinst;
@@ -123,12 +139,11 @@ typedef struct {
     POINT         drag_start_screen;
     POINT         win_start_pos;
 
-    /* Background fetch sync */
-    CRITICAL_SECTION cs;
-    volatile LONG    fetch_running;
-    volatile LONG    exiting;
-    HANDLE           fetch_thread;
-    bool             refresh_when_idle;
+    /* Only the UI thread modifies the displayed snapshot. */
+    volatile LONG exiting;
+    FetchTask     tasks[PROV_COUNT];
+    RefreshState  refresh[PROV_COUNT];
+    ActivityWatch watch;
     bool             owns_hicon;
     bool             dock_hidden;
     bool             isolated_mode;
@@ -180,9 +195,7 @@ static void build_tray_tooltip(wchar_t *out, size_t cap) {
     size_t len = wcslen(out);
 
     QuotaSnapshot snap_copy;
-    EnterCriticalSection(&g_app.cs);
     snap_copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
 
     ProviderId shown[PROV_COUNT];
     int n = quota_collect_shown_providers(&g_app.cfg, &snap_copy, shown);
@@ -193,8 +206,8 @@ static void build_tray_tooltip(wchar_t *out, size_t cap) {
         const ProviderQuota *pq = &snap_copy.providers[pid];
         const wchar_t *sname = provider_short_name(pid);
         wchar_t item[48] = {0};
-        bool primary = pq->primary.valid && !pq->primary.cached;
-        bool secondary = pq->secondary.valid && !pq->secondary.cached;
+        bool primary = quota_window_is_displayable(&pq->primary, now_unix_secs());
+        bool secondary = quota_window_is_displayable(&pq->secondary, now_unix_secs());
         if (pq->state == STATE_OK && pq->is_balance_mode && pq->balance_primary[0]) {
             _snwprintf(item, 48, L"%ls %ls", sname, pq->balance_primary);
         } else if (pq->state == STATE_OK && (primary || secondary)) {
@@ -213,6 +226,8 @@ static void build_tray_tooltip(wchar_t *out, size_t cap) {
             continue;
         }
         item[47] = L'\0';
+        if (pq->stale || (primary && pq->primary.cached) || (secondary && pq->secondary.cached))
+            wcsncat(item, ui_text(L" (缓存)", L" (cached)"), 47 - wcslen(item));
 
         const wchar_t *sep = (added == 0) ? L"\n" : L" | ";
         size_t need = wcslen(sep) + wcslen(item);
@@ -255,92 +270,96 @@ static void tray_remove(void) {
  * Background Fetch Worker
  * ============================================================================ */
 
-typedef struct {
-    bool force;
-    bool selected[PROV_COUNT];
-} FetchTaskArgs;
-
-/* Called with g_app.cs held. */
-static void post_quota_ready(void) {
-    if (g_app.hwnd_dock && InterlockedCompareExchange(&g_app.exiting, 0, 0) == 0) {
-        PostMessageW(g_app.hwnd_dock, WM_APP_QUOTA_READY, 0, 0);
-    }
-}
-
-static void publish_provider_quota(ProviderId id, const ProviderQuota *quota) {
-    EnterCriticalSection(&g_app.cs);
-    g_app.snap.providers[id] = *quota;
-    if (quota->state == STATE_OK && quota->last_updated > g_app.snap.last_refresh_all) {
-        g_app.snap.last_refresh_all = quota->last_updated;
-    }
-    post_quota_ready();
-    LeaveCriticalSection(&g_app.cs);
-}
-
 static DWORD WINAPI fetch_worker_proc(LPVOID param) {
-    FetchTaskArgs task = *(FetchTaskArgs *)param;
-    free(param);
-
-    if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
-        InterlockedExchange(&g_app.fetch_running, 0);
-        return 0;
+    FetchTask *task = param;
+    HWND target = task->target;
+    ProviderQuota previous = task->result;
+    providers_fetch_one(&task->result, task->force, &g_app.exiting);
+    if (InterlockedCompareExchange(&g_app.exiting, 0, 0)) return 0;
+    if (!g_app.isolated_mode && quota_cache_due(&previous, &task->result, task->saved_at) &&
+        quota_cache_save(&task->result, now_unix_secs())) {
+        task->saved_at = task->result.last_updated;
     }
-
-    QuotaSnapshot local_copy;
-    EnterCriticalSection(&g_app.cs);
-    local_copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
-
-    providers_fetch_cancellable(&local_copy, task.selected, task.force, &g_app.exiting, publish_provider_quota);
-
-    if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) {
-        InterlockedExchange(&g_app.fetch_running, 0);
-        return 0;
-    }
-
-    EnterCriticalSection(&g_app.cs);
-    g_app.snap = local_copy;
-    g_app.snap.is_refreshing = false;
-    InterlockedExchange(&g_app.fetch_running, 0);
-    post_quota_ready();
-    LeaveCriticalSection(&g_app.cs);
+    /* No task access after this release. A timer also drains completed work
+       in case the window message queue was full. */
+    InterlockedExchange(&task->ready, 1);
+    PostMessageW(target, WM_APP_QUOTA_READY, 0, 0);
     return 0;
 }
 
-static void trigger_async_fetch(bool force) {
-    if (InterlockedCompareExchange(&g_app.exiting, 0, 0) != 0) return;
-    if (InterlockedCompareExchange(&g_app.fetch_running, 1, 0) != 0) return;
-    g_app.refresh_when_idle = false;
-
-    if (g_app.fetch_thread) {
-        CloseHandle(g_app.fetch_thread);
-        g_app.fetch_thread = NULL;
+static bool collect_finished(void) {
+    bool any = false;
+    for (int i = 0; i < PROV_COUNT; i++) {
+        FetchTask *task = &g_app.tasks[i];
+        if (!task->thread || !InterlockedExchange(&task->ready, 0)) continue;
+        CloseHandle(task->thread);
+        task->thread = NULL;
+        g_app.snap.manual_refresh_mask &= ~(1U << i);
+        if (task->discard) {
+            task->discard = false;
+            any = true;
+            continue;
+        }
+        ProviderQuota *q = &g_app.snap.providers[i];
+        *q = task->result;
+        providers_prune_expired(q, now_unix_secs());
+        refresh_finished(&g_app.refresh[i], q, GetTickCount64());
+        if (!q->stale && q->state == STATE_OK && q->last_updated > g_app.snap.last_refresh_all)
+            g_app.snap.last_refresh_all = q->last_updated;
+        any = true;
     }
+    return any;
+}
 
-    EnterCriticalSection(&g_app.cs);
-    g_app.snap.is_refreshing = true;
-    LeaveCriticalSection(&g_app.cs);
+/* Never wait for another provider. A repeated click joins the in-flight request. */
+static void request_refresh(RefreshReason reason, int focus) {
+    if (InterlockedCompareExchange(&g_app.exiting, 0, 0)) return;
+    ULONGLONG now = GetTickCount64();
+    time_t wall = time(NULL);
+    for (int i = 0; i < PROV_COUNT; i++) {
+        if (focus >= 0 && focus != i) continue;
+        FetchTask *task = &g_app.tasks[i];
+        RefreshState *state = &g_app.refresh[i];
+        ProviderQuota *q = &g_app.snap.providers[i];
+        bool in_view = g_app.card_visible && (g_app.card_focus_prov < 0 || g_app.card_focus_prov == i);
+        if (!task->thread && refresh_due(&g_app.cfg, q, state, reason, in_view, now, wall)) {
+            task->result = *q;
+            task->force = reason == REFRESH_MANUAL;
+            task->target = g_app.hwnd_dock;
+            task->thread = CreateThread(NULL, 0, fetch_worker_proc, task, 0, NULL);
+            if (task->thread) state->activity = state->changed = false;
+        }
+        if (reason == REFRESH_MANUAL && task->thread) g_app.snap.manual_refresh_mask |= 1U << i;
+    }
+}
 
-    FetchTaskArgs *args = (FetchTaskArgs *)malloc(sizeof(FetchTaskArgs));
-    if (!args) {
-        EnterCriticalSection(&g_app.cs);
-        g_app.snap.is_refreshing = false;
-        LeaveCriticalSection(&g_app.cs);
-        InterlockedExchange(&g_app.fetch_running, 0);
-        return;
+static void poll_refresh(RefreshReason reason) {
+    ULONGLONG previous_login = g_app.watch.login_stamp;
+    refresh_poll(&g_app.watch, &g_app.cfg, g_app.refresh);
+    bool repaint = false;
+    double now = now_unix_secs();
+    if (g_app.watch.login_stamp != previous_login) {
+        ProviderQuota *q = &g_app.snap.providers[PROV_CODEX];
+        uint64_t current = providers_saved_account(PROV_CODEX);
+        if (q->account_id != current) {
+            FetchTask *task = &g_app.tasks[PROV_CODEX];
+            task->discard = task->thread != NULL;
+            *q = (ProviderQuota){.id = PROV_CODEX, .state = STATE_LOADING, .account_id = current};
+            if (!g_app.isolated_mode) quota_cache_load(q, now);
+            g_app.refresh[PROV_CODEX] = (RefreshState){0};
+            repaint = true;
+        }
     }
-    args->force = force;
-    memcpy(args->selected, g_app.cfg.visible, sizeof(args->selected));
-    HANDLE th = CreateThread(NULL, 0, fetch_worker_proc, args, 0, NULL);
-    if (th) {
-        g_app.fetch_thread = th;
-    } else {
-        free(args);
-        EnterCriticalSection(&g_app.cs);
-        g_app.snap.is_refreshing = false;
-        LeaveCriticalSection(&g_app.cs);
-        InterlockedExchange(&g_app.fetch_running, 0);
+    for (int i = 0; i < PROV_COUNT; ++i) {
+        if (g_app.tasks[i].thread && InterlockedCompareExchange(&g_app.tasks[i].ready, 0, 0))
+            repaint = true;
+        if (providers_prune_expired(&g_app.snap.providers[i], now)) {
+            g_app.refresh[i].changed = true;
+            repaint = true;
+        }
     }
+    if (repaint) PostMessageW(g_app.hwnd_dock, WM_APP_QUOTA_READY, 1, 0);
+    request_refresh(reason, -1);
 }
 
 /* ============================================================================
@@ -430,9 +449,7 @@ static void update_budget_view(QuotaSnapshot *snap, const DeepSeekBudgetLedger *
 }
 
 static void snapshot_for_paint(QuotaSnapshot *copy) {
-    EnterCriticalSection(&g_app.cs);
     *copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
     update_budget_view(copy, &g_app.deepseek_ledger, &g_app.cfg);
 }
 
@@ -678,7 +695,7 @@ static void repaint_card(void) {
 
     int cw = g_app.card_layout.width;
     int ch = g_app.card_layout.height;
-    int gap = (int)lroundf(4.0f * (g_app.dpi / 96.0f));
+    int gap = (int)lroundf(4.0f * g_app.card_layout.scale);
     int cx = 0, cy = 0;
 
     if (!g_app.cfg.horizontal) {
@@ -736,6 +753,7 @@ static void show_card(int focus_prov, bool from_grip) {
     g_app.card_visible = true;
     g_app.card_from_grip = from_grip;
     g_app.card_focus_prov = focus_prov;
+    if (g_app.cfg.smart_refresh) request_refresh(REFRESH_OPEN, focus_prov);
     g_app.card_leave_tick = 0;
     g_app.card_grace_until = 0;
     g_app.dock_leave_tick = 0;
@@ -803,9 +821,7 @@ static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
     SIZE available = {wa.right - wa.left, wa.bottom - wa.top};
 
     QuotaSnapshot snap_copy;
-    EnterCriticalSection(&g_app.cs);
     snap_copy = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
     render_calc_dock_layout(&g_app.cfg, &snap_copy, g_app.dpi, available, &g_app.dock_layout);
 
     /* Keep docked to the same monitor when layout, DPI or provider count changes. */
@@ -846,7 +862,9 @@ static void apply_dock_geometry(bool preserve_pos, UINT override_dpi) {
 
 static void reset_refresh_timer(void) {
     KillTimer(g_app.hwnd_dock, TIMER_AUTO_REFRESH);
-    SetTimer(g_app.hwnd_dock, TIMER_AUTO_REFRESH, (UINT)g_app.cfg.refresh_secs * 1000U, NULL);
+    refresh_watch_close(&g_app.watch);
+    refresh_poll(&g_app.watch, &g_app.cfg, g_app.refresh);
+    SetTimer(g_app.hwnd_dock, TIMER_AUTO_REFRESH, 2000, NULL);
 }
 
 /* ============================================================================
@@ -1142,6 +1160,20 @@ static void append_deepseek_budget_menu(HMENU menu) {
  * Popup Context Menu (shared by Dock right-click & Tray right-click)
  * ============================================================================ */
 
+static void append_scale_menu(HMENU parent, const wchar_t *name, UINT first, int current, int standard) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    wchar_t label[64];
+    for (UINT i = 0; i < ARRAYSIZE(scale_presets); i++) {
+        int pct = scale_presets[i];
+        const wchar_t *suffix = pct == standard ? ui_text(L"（默认）", L" (default)") : L"";
+        _snwprintf(label, ARRAYSIZE(label), L"%d%%%ls", pct, suffix);
+        AppendMenuW(menu, MF_STRING | (pct == current ? MF_CHECKED : 0), first + i, label);
+    }
+    _snwprintf(label, ARRAYSIZE(label), L"%ls (%d%%)", name, current);
+    AppendMenuW(parent, MF_POPUP, (UINT_PTR)menu, label);
+}
+
 static void show_context_menu(HWND hwnd, POINT pt_screen) {
     if (g_app.menu_open) return;
     hide_card();
@@ -1159,9 +1191,10 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     AppendMenuW(m_layout, MF_STRING | (!g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_VERTICAL,   ui_text(L"竖排", L"Vertical"));
     AppendMenuW(m_layout, MF_STRING | ( g_app.cfg.horizontal ? MF_CHECKED : 0), CMD_LAYOUT_HORIZONTAL, ui_text(L"横排胶囊", L"Horizontal"));
     AppendMenuW(m_layout, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 85  ? MF_CHECKED : 0), CMD_SCALE_85,  ui_text(L"紧凑尺寸 (85%)", L"Compact (85%)"));
-    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 100 ? MF_CHECKED : 0), CMD_SCALE_100, ui_text(L"标准尺寸 (100%)", L"Standard (100%)"));
-    AppendMenuW(m_layout, MF_STRING | (g_app.cfg.ring_scale_pct == 120 ? MF_CHECKED : 0), CMD_SCALE_120, ui_text(L"大号尺寸 (120%)", L"Large (120%)"));
+    append_scale_menu(m_layout, ui_text(L"圆环浮窗", L"Dock"), CMD_DOCK_SCALE_FIRST,
+                      g_app.cfg.dock_scale_pct, DEFAULT_DOCK_SCALE_PCT);
+    append_scale_menu(m_layout, ui_text(L"弹出卡片", L"Popup cards"), CMD_CARD_SCALE_FIRST,
+                      g_app.cfg.card_scale_pct, DEFAULT_CARD_SCALE_PCT);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_layout, ui_text(L"浮窗布局与尺寸", L"Layout and size"));
 
     /* Appearance submenu */
@@ -1180,9 +1213,7 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
     /* Providers visibility submenu */
     HMENU m_prov = CreatePopupMenu();
     QuotaSnapshot snap_menu;
-    EnterCriticalSection(&g_app.cs);
     snap_menu = g_app.snap;
-    LeaveCriticalSection(&g_app.cs);
     AppendMenuW(m_prov, MF_STRING | (g_app.cfg.hide_unavailable ? MF_CHECKED : 0),
                 CMD_TOGGLE_HIDE_UNAVAILABLE, ui_text(L"自动隐藏不可用项", L"Hide unavailable services"));
     AppendMenuW(m_prov, MF_SEPARATOR, 0, NULL);
@@ -1192,6 +1223,8 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
         ProviderState st = snap_menu.providers[i].state;
         if (st == STATE_NO_AUTH) {
             _snwprintf(lbl, 96, ui_text(L"%ls  [未登录]", L"%ls  [Signed out]"), base);
+        } else if (snap_menu.providers[i].stale) {
+            _snwprintf(lbl, 96, ui_text(L"%ls  [缓存]", L"%ls  [Cached]"), base);
         } else if (st == STATE_OK) {
             _snwprintf(lbl, 96, ui_text(L"%ls  [已接入]", L"%ls  [Connected]"), base);
         } else {
@@ -1206,9 +1239,12 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
 
     /* Refresh interval submenu */
     HMENU m_int = CreatePopupMenu();
-    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 60  ? MF_CHECKED : 0), CMD_INTERVAL_60,  ui_text(L"每 1 分钟", L"Every 1 minute"));
-    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 120 ? MF_CHECKED : 0), CMD_INTERVAL_120, ui_text(L"每 2 分钟（推荐）", L"Every 2 minutes (recommended)"));
-    AppendMenuW(m_int, MF_STRING | (g_app.cfg.refresh_secs == 300 ? MF_CHECKED : 0), CMD_INTERVAL_300, ui_text(L"每 5 分钟", L"Every 5 minutes"));
+    AppendMenuW(m_int, MF_STRING | (g_app.cfg.smart_refresh ? MF_CHECKED : 0), CMD_INTERVAL_SMART,
+                ui_text(L"智能刷新（推荐）", L"Smart refresh (recommended)"));
+    AppendMenuW(m_int, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m_int, MF_STRING | (!g_app.cfg.smart_refresh && g_app.cfg.refresh_secs == 60  ? MF_CHECKED : 0), CMD_INTERVAL_60,  ui_text(L"每 1 分钟", L"Every 1 minute"));
+    AppendMenuW(m_int, MF_STRING | (!g_app.cfg.smart_refresh && g_app.cfg.refresh_secs == 120 ? MF_CHECKED : 0), CMD_INTERVAL_120, ui_text(L"每 2 分钟", L"Every 2 minutes"));
+    AppendMenuW(m_int, MF_STRING | (!g_app.cfg.smart_refresh && g_app.cfg.refresh_secs == 300 ? MF_CHECKED : 0), CMD_INTERVAL_300, ui_text(L"每 5 分钟", L"Every 5 minutes"));
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)m_int, ui_text(L"自动刷新频率", L"Auto-refresh interval"));
 
     /* Auto-collapse submenu (both docked floating pill & popup detail card) */
@@ -1281,7 +1317,7 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
 
     switch (cmd) {
         case CMD_REFRESH:
-            trigger_async_fetch(true);
+            request_refresh(REFRESH_MANUAL, -1);
             repaint_card();
             break;
         case CMD_OPEN_OVERVIEW:
@@ -1307,12 +1343,6 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             g_app.cfg.horizontal = false; need_save = need_relayout = true; break;
         case CMD_LAYOUT_HORIZONTAL:
             g_app.cfg.horizontal = true;  need_save = need_relayout = true; break;
-        case CMD_SCALE_85:
-            g_app.cfg.ring_scale_pct = 85;  need_save = need_relayout = true; break;
-        case CMD_SCALE_100:
-            g_app.cfg.ring_scale_pct = 100; need_save = need_relayout = true; break;
-        case CMD_SCALE_120:
-            g_app.cfg.ring_scale_pct = 120; need_save = need_relayout = true; break;
         case CMD_THEME_DARK:
             g_app.cfg.dark_theme = true;  need_save = true;
             if (!g_app.dock_hidden) repaint_dock();
@@ -1411,12 +1441,16 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             need_save = true;
             repaint_dock();
             break;
+        case CMD_INTERVAL_SMART:
         case CMD_INTERVAL_60:
-            g_app.cfg.refresh_secs = 60;  reset_refresh_timer(); need_save = true; break;
         case CMD_INTERVAL_120:
-            g_app.cfg.refresh_secs = 120; reset_refresh_timer(); need_save = true; break;
         case CMD_INTERVAL_300:
-            g_app.cfg.refresh_secs = 300; reset_refresh_timer(); need_save = true; break;
+            g_app.cfg.smart_refresh = cmd == CMD_INTERVAL_SMART;
+            if (!g_app.cfg.smart_refresh)
+                g_app.cfg.refresh_secs = cmd == CMD_INTERVAL_60 ? 60 : cmd == CMD_INTERVAL_120 ? 120 : 300;
+            reset_refresh_timer();
+            need_save = true;
+            break;
         case CMD_TOGGLE_AUTOSTART: {
             AutostartState state = config_autostart_state();
             bool enable = state != AUTOSTART_ENABLED;
@@ -1451,7 +1485,13 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
             DestroyWindow(g_app.hwnd_dock);
             break;
         default:
-            if (cmd >= CMD_BUDGET_LIMIT_FIRST && cmd <= CMD_BUDGET_LIMIT_LAST) {
+            if (cmd >= CMD_DOCK_SCALE_FIRST && cmd <= CMD_DOCK_SCALE_LAST) {
+                g_app.cfg.dock_scale_pct = scale_presets[cmd - CMD_DOCK_SCALE_FIRST];
+                need_save = need_relayout = true;
+            } else if (cmd >= CMD_CARD_SCALE_FIRST && cmd <= CMD_CARD_SCALE_LAST) {
+                g_app.cfg.card_scale_pct = scale_presets[cmd - CMD_CARD_SCALE_FIRST];
+                need_save = true;
+            } else if (cmd >= CMD_BUDGET_LIMIT_FIRST && cmd <= CMD_BUDGET_LIMIT_LAST) {
                 need_save = edit_deepseek_budget(cmd);
                 if (need_save) repaint_dock();
             } else if (cmd >= CMD_VIS_BASE && cmd < CMD_VIS_BASE + PROV_COUNT) {
@@ -1464,8 +1504,7 @@ static void show_context_menu(HWND hwnd, POINT pt_screen) {
                     g_app.cfg.visible[idx] = !g_app.cfg.visible[idx];
                     need_save = need_relayout = true;
                     if (g_app.cfg.visible[idx]) {
-                        g_app.refresh_when_idle = true;
-                        trigger_async_fetch(false);
+                        request_refresh(REFRESH_MANUAL, idx);
                     }
                 }
             }
@@ -1529,7 +1568,7 @@ static LRESULT CALLBACK card_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONDOWN: {
             POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
             if (PtInRect(&g_app.card_layout.refresh_btn_rect, pt)) {
-                trigger_async_fetch(true);
+                request_refresh(REFRESH_MANUAL, g_app.card_focus_prov);
                 repaint_card();
             } else {
                 hide_card();
@@ -1638,13 +1677,12 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
 
         case WM_APP_QUOTA_READY: {
+            if (!collect_finished() && !wp) return 0;
             /* A refresh may change which providers are available. */
             QuotaSnapshot snap_now;
-            EnterCriticalSection(&g_app.cs);
             snap_now = g_app.snap;
-            LeaveCriticalSection(&g_app.cs);
             const ProviderQuota *wallet = &snap_now.providers[PROV_DEEPSEEK];
-            if (wallet->state == STATE_OK && wallet->is_balance_mode &&
+            if (wallet->state == STATE_OK && !wallet->stale && wallet->is_balance_mode &&
                 deepseek_budget_record(&g_app.deepseek_ledger, &wallet->deepseek_wallet, wallet->last_updated)) {
                 g_app.deepseek_ledger_dirty = true;
             }
@@ -1664,7 +1702,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 apply_dock_geometry(true, 0);
                 if (was_collapsed && saved_edge != EDGE_NONE && g_app.cfg.edge_hide_ms > 0) {
                     int tw = 0, th = 0, tx = 0, ty = 0;
-                    render_calc_collapsed_size(saved_edge, g_app.dock_layout.visible_count, g_app.dpi, &tw, &th);
+                    render_calc_collapsed_size(&g_app.cfg, saved_edge, g_app.dock_layout.visible_count, g_app.dpi, &tw, &th);
                     calc_collapsed_tab_pos(saved_edge, g_app.expanded_x, g_app.expanded_y,
                                            g_app.dock_layout.width, g_app.dock_layout.height,
                                            tw, th, &tx, &ty);
@@ -1680,7 +1718,6 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (g_app.card_visible) repaint_card();
             }
             tray_add_or_update(false);
-            if (!snap_now.is_refreshing && g_app.refresh_when_idle) trigger_async_fetch(false);
             return 0;
         }
 
@@ -1689,7 +1726,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
                 POINT pt = {0};
                 if (GetCursorPos(&pt)) show_context_menu(hwnd, pt);
-            } else if (ev == WM_LBUTTONUP) {
+            } else if (ev == WM_LBUTTONUP || ev == NIN_KEYSELECT || ev == NIN_SELECT) {
                 if (g_app.dock_hidden) {
                     g_app.dock_hidden = false;
                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1702,7 +1739,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     show_card_from_tray();
                 }
             } else if (ev == WM_LBUTTONDBLCLK) {
-                trigger_async_fetch(true);
+                request_refresh(REFRESH_MANUAL, -1);
             }
             return 0;
         }
@@ -1866,9 +1903,12 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC) poll_refresh(REFRESH_WAKE);
+            return TRUE;
         case WM_TIMER:
             if (wp == TIMER_AUTO_REFRESH) {
-                trigger_async_fetch(false);
+                poll_refresh(REFRESH_TICK);
             } else if (wp == TIMER_CLOCK_REDRAW) {
                 /* Refresh pacing white dots (1% precision) and reset countdowns locally */
                 if (!g_app.dock_hidden) repaint_dock();
@@ -1963,7 +2003,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         g_app.edge_anim_t = g_app.edge_anim_to;
                         if (g_app.edge_anim_to >= 0.99f) {
                             int tw = 0, th = 0, tx = 0, ty = 0;
-                            render_calc_collapsed_size(g_app.collapsed_edge, g_app.dock_layout.visible_count, g_app.dpi, &tw, &th);
+                            render_calc_collapsed_size(&g_app.cfg, g_app.collapsed_edge, g_app.dock_layout.visible_count, g_app.dpi, &tw, &th);
                             calc_collapsed_tab_pos(g_app.collapsed_edge,
                                                    g_app.expanded_x, g_app.expanded_y,
                                                    g_app.dock_layout.width, g_app.dock_layout.height,
@@ -2009,6 +2049,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DESTROY:
             InterlockedExchange(&g_app.exiting, 1);
             if (g_app.deepseek_ledger_dirty) config_save_deepseek_ledger(&g_app.deepseek_ledger);
+            refresh_watch_close(&g_app.watch);
             KillTimer(hwnd, TIMER_AUTO_REFRESH);
             KillTimer(hwnd, TIMER_CLOCK_REDRAW);
             KillTimer(hwnd, TIMER_HOVER_SHOW);
@@ -2020,9 +2061,7 @@ static LRESULT CALLBACK dock_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyWindow(g_app.hwnd_card);
                 g_app.hwnd_card = NULL;
             }
-            EnterCriticalSection(&g_app.cs);
             g_app.hwnd_dock = NULL;
-            LeaveCriticalSection(&g_app.cs);
             PostQuitMessage(0);
             return 0;
     }
@@ -2187,19 +2226,24 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
     g_app.card_focus_prov = -1;
     g_app.pending_hover_prov = -1;
     g_app.wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
-    InitializeCriticalSection(&g_app.cs);
 
     config_load(&g_app.cfg);
     ui_set_language(g_app.cfg.language);
     config_load_deepseek_ledger(&g_app.deepseek_ledger);
     if (!isolated && !autostart) config_sync_autostart_path();
     providers_init_defaults(&g_app.snap);
+    for (int i = 0; i < PROV_COUNT; i++) {
+        if (!g_app.cfg.visible[i]) continue;
+        ProviderQuota *q = &g_app.snap.providers[i];
+        q->account_id = providers_saved_account(q->id);
+        if (!isolated && quota_cache_load(q, now_unix_secs()))
+            g_app.tasks[i].saved_at = q->last_updated;
+    }
 
     ULONG_PTR gdip_token = 0;
     GdiplusStartupInput gsi = { 1, NULL, FALSE, FALSE };
     if (GdiplusStartup(&gdip_token, &gsi, NULL) != GDIP_OK) {
         MessageBoxW(NULL, ui_text(L"GDI+ 初始化失败。", L"Could not initialize GDI+."), APP_NAME_W, MB_ICONERROR);
-        DeleteCriticalSection(&g_app.cs);
         if (hmutex) CloseHandle(hmutex);
         return 1;
     }
@@ -2247,14 +2291,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
         if (g_app.owns_hicon && g_app.hicon_app) DestroyIcon(g_app.hicon_app);
         svg_logos_shutdown();
         GdiplusShutdown(gdip_token);
-        DeleteCriticalSection(&g_app.cs);
         if (hmutex) CloseHandle(hmutex);
         return 1;
     }
 
     apply_dock_geometry(false, 0);
     ShowWindow(g_app.hwnd_dock, SW_SHOWNOACTIVATE);
-    trigger_async_fetch(true);
+    request_refresh(REFRESH_TICK, -1);
     tray_add_or_update(true);
     reset_refresh_timer();
     SetTimer(g_app.hwnd_dock, TIMER_CLOCK_REDRAW, 5000, NULL);
@@ -2267,15 +2310,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
     }
 
     InterlockedExchange(&g_app.exiting, 1);
-    bool worker_stopped = true;
-    if (g_app.fetch_thread) {
-        /* Give any in-flight HTTP call up to 1.5s to exit cleanly before releasing sync primitives */
-        if (WaitForSingleObject(g_app.fetch_thread, 1500) != WAIT_OBJECT_0) {
-            worker_stopped = false;
-        }
-        CloseHandle(g_app.fetch_thread);
-        g_app.fetch_thread = NULL;
+    HANDLE pending[PROV_COUNT];
+    DWORD count = 0;
+    for (int i = 0; i < PROV_COUNT; ++i) {
+        if (g_app.tasks[i].thread) pending[count++] = g_app.tasks[i].thread;
     }
+    if (count) WaitForMultipleObjects(count, pending, TRUE, 1500);
+    for (DWORD i = 0; i < count; ++i) CloseHandle(pending[i]);
 
     if (g_app.owns_hicon && g_app.hicon_app) {
         DestroyIcon(g_app.hicon_app);
@@ -2283,9 +2324,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE hprev, LPWSTR cmdline, int show) 
     }
     svg_logos_shutdown();
     GdiplusShutdown(gdip_token);
-    if (worker_stopped) {
-        DeleteCriticalSection(&g_app.cs);
-    }
     if (hmutex) CloseHandle(hmutex);
     return (int)msg.wParam;
 }

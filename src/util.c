@@ -92,6 +92,15 @@ bool get_exe_path_w(wchar_t *out, size_t cap) {
     return (n > 0 && n < cap);
 }
 
+bool get_codex_home_w(wchar_t *out, size_t cap) {
+    DWORD len = GetEnvironmentVariableW(L"CODEX_HOME", out, (DWORD)cap);
+    if (len > 0) return len < cap;
+    wchar_t home[MAX_PATH];
+    if (!get_user_home_w(home, ARRAYSIZE(home))) return false;
+    int n = _snwprintf(out, cap, L"%ls\\.codex", home);
+    return n > 0 && (size_t)n < cap;
+}
+
 bool get_exe_dir_w(wchar_t *out, size_t cap) {
     if (!get_exe_path_w(out, cap)) return false;
     wchar_t *slash = wcsrchr(out, L'\\');

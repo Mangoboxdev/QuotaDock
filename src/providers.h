@@ -4,6 +4,9 @@
 #include "quota.h"
 
 void providers_init_defaults(QuotaSnapshot *snap);
+uint64_t providers_saved_account(ProviderId id);
+bool providers_prune_expired(ProviderQuota *quota, double now);
+void providers_fetch_one(ProviderQuota *quota, bool force, volatile LONG *cancel_flag);
 void providers_fetch_codex(ProviderQuota *out, bool force);
 void providers_fetch_antigravity(ProviderQuota *out, bool force);
 void providers_fetch_claude(ProviderQuota *out, bool force);

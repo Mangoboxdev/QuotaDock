@@ -1,71 +1,109 @@
-# QuotaDock
+<h1 align="center">QuotaDock</h1>
 
-[![Build Windows Portable](https://github.com/Mangoboxdev/QuotaDock/actions/workflows/build.yml/badge.svg)](https://github.com/Mangoboxdev/QuotaDock/actions/workflows/build.yml)
-[![Latest Release](https://img.shields.io/github/v/release/Mangoboxdev/QuotaDock)](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-
-QuotaDock 是一款 Windows 便携额度浮窗。可以集中查看 Codex、Antigravity、Claude、GitHub Copilot 等 10 个平台的剩余额度和重置时间，也能跟踪 DeepSeek 余额与日／周预算。界面支持简体中文和 English。
+<p align="center">把 10 个 AI 平台的剩余额度、重置时间和 DeepSeek 预算放在 Windows 桌面上。</p>
 
 <p align="center">
-  <img src="docs/preview-v1.1.5-dock-vertical.png" alt="深色竖排浮窗，DeepSeek 表盘下方显示整数余额" width="71" />
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/preview-v1.1.5-overview-zh.png" alt="简体中文双列总览，含 Antigravity 分组额度和 DeepSeek 预算条" width="670" />
+  <a href="https://github.com/Mangoboxdev/QuotaDock/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/Mangoboxdev/QuotaDock?label=Windows%20x64" /></a>
+  <a href="https://github.com/Mangoboxdev/QuotaDock/actions/workflows/build.yml"><img alt="Windows 构建" src="https://github.com/Mangoboxdev/QuotaDock/actions/workflows/build.yml/badge.svg?branch=main" /></a>
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/License-MIT-green.svg" /></a>
 </p>
-<p align="center"><sub>v1.1.5 简体中文界面，图中为示例额度</sub></p>
+
+<p align="center">
+  <a href="https://github.com/Mangoboxdev/QuotaDock/releases/latest/download/QuotaDock-Portable-win64.zip"><strong>下载 Windows 便携包</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Mangoboxdev/QuotaDock/releases/latest/download/QuotaDock.exe">单文件 EXE</a>
+  &nbsp; · &nbsp; <a href="https://github.com/Mangoboxdev/QuotaDock/releases/tag/v1.2.2">v1.2.2 更新说明</a>
+</p>
+
+<p align="center">
+  <img src="docs/preview-antigravity-dark.png" alt="横排圆环浮窗与 Antigravity 详情，按 Gemini 和 Claude / GPT 分组" width="365" />
+  &nbsp;&nbsp;
+  <img src="docs/preview-overview.png" alt="Codex、Antigravity、GitHub Copilot 和 DeepSeek 的额度总览" width="317" />
+</p>
+<p align="center"><sub>v1.2.2 · 圆环浮窗默认 100%，弹出卡片默认 75%。所有截图都使用示例数据。</sub></p>
+
+## 快速上手
+
+1. 解压便携包，双击 `QuotaDock.exe`。无需安装。升级时先从托盘退出旧版，再替换程序，保留原来的 `QuotaDock.ini`。
+2. 右键浮窗或托盘图标，打开「显示订阅项」，勾选需要查看的平台。程序会尝试复用本机已有的登录。首次使用时，请先登录对应平台。
+3. 悬停圆环看单个平台的详情，悬停三个点看总览。点击卡片右上角的刷新按钮，详情只查当前平台，总览查询所有勾选的平台。
+
+右键打开「浮窗布局与尺寸」即可**分别调整大小**。选择「圆环浮窗」调整圆环和贴边细条，选择「弹出卡片」调整总览和详情。两项都可选择 75%、85%、100% 或 120%。
 
 <details>
-<summary>查看英文面板和浅色横排浮窗</summary>
+<summary>查看更多截图 · 深浅主题、横竖布局、英文界面和十平台总览</summary>
 
 <p align="center">
-  <img src="docs/preview-v1.1.5-overview-en.png" alt="English quota overview with Antigravity and DeepSeek daily budget" width="400" />
+  <img src="docs/preview-dock-light.png" alt="浅色横排浮窗" width="282" />
 </p>
 <p align="center">
-  <img src="docs/preview-v1.1.5-dock-horizontal.png" alt="浅色横排浮窗" width="600" />
+  <img src="docs/preview-antigravity.png" alt="浅色 Antigravity 详情" width="357" />
+  &nbsp;&nbsp;
+  <img src="docs/preview-overview-en.png" alt="英文额度总览" width="246" />
+</p>
+<p align="center">
+  <img src="docs/preview-codex.png" alt="Codex 的 5 小时和每周剩余额度" width="340" />
+  &nbsp;&nbsp;
+  <img src="docs/preview-deepseek.png" alt="DeepSeek 余额和日预算" width="340" />
+</p>
+<p align="center">
+  <img src="docs/preview-dock.png" alt="深色竖排浮窗" width="72" />
+  &nbsp;
+  <img src="docs/preview-all.png" alt="十个平台的双列总览" width="620" />
 </p>
 </details>
 
-## 核心特性
+## 智能刷新与启动
 
-- 单文件 `QuotaDock.exe` 使用 C11、Windows 原生 `Win32 / GDI+ / WinHTTP / Credential Manager` 和系统内置 `winsqlite3.dll`。
-- **并行读取与自动隐藏**。启动、手动和定时刷新均并行查询勾选的平台，额度读到后逐项显示。未登录或读取失败的项目默认隐藏，恢复后重新显示。
-- **额度仪表和 1% 精度建议用量白点**
-  - 双周期使用上下双弧。100° 上弧显示短周期或 Cursor Auto 池，208° 下弧显示长周期或 Cursor API 池。
-  - 单周期和余额使用 270° 油量仪表，左下 0%，经顶部到右下 100%。
-  - **订阅额度颜色**按剩余比例显示。绿色 `≥ 30%`，橙色 `10%–29%`，红色 `< 10%`。
-  - Antigravity 使用官方图标，分组显示 Gemini 与 Claude / GPT 的 5 小时和每周额度。
-  - DeepSeek 表盘下沿显示整数余额，彩弧以本机记录的最高余额为满格。详情用额度条显示余额和剩余预算，金额精确到分。
-  - 总览显示 5 个及以上平台时自动使用双列。浮窗和总览随显示器工作区调整大小。
-- **四边实时磁吸 & 贴边自动收起**：
-  - 拖动靠近屏幕任意四边（含任务栏上沿）自动实时磁吸对齐可见胶囊边缘，支持多显示器（含副屏负坐标）与 Per-Monitor V2 高分屏缩放。
-  - 支持在菜单中预设或**弹窗自定义秒数**：
-    - **浮窗贴边自动收起**：鼠标移开设定秒数后通过 150ms 缓动动画缩成带各平台状态小点的极简贴边细条，鼠标贴边即刻滑出。
-    - **详情卡片自动隐藏**：鼠标移开三个点 / 圆环 / 卡片后按自定义秒数自动隐藏（默认 `0.5 秒`）。
-- **便携免安装和开机自启**。设置保存在同目录的 `QuotaDock.ini`。右键开启「开机自动启动」，程序会在登录 Windows 后启动。如果菜单显示「Windows 已禁用」，点击即可进入系统的启动应用设置。移动便携目录后，手动运行程序可修复失效的自启路径。
+各平台独立查询，先收到的结果先显示。后台刷新时会保留当前读数。新安装和沿用旧版默认 2 分钟间隔的用户会自动启用智能刷新，也可在右键菜单「自动刷新频率」中选择固定 1、2 或 5 分钟。
 
-## 下载与使用
+| 使用场景 | 智能刷新如何工作 |
+| --- | --- |
+| 持续使用 Codex | 监听 Windows 会话目录变动通知，合并连续写入，距上次查询完成至少 10 秒再查。不会打开会话文件。 |
+| Antigravity 本地服务可用 | 约每 10 秒查询一次。优先读取本地额度汇总，缺少的周期可用同一账号的数据补齐。 |
+| 打开详情或总览 | 按需更新可见平台，持续查看时多数平台约每 15 秒查询一次。 |
+| 空闲或唤醒 | 多数平台空闲时约每分钟查询，Claude 和 Grok 约每 2 分钟查询。电脑从睡眠恢复时会触发检查。 |
+| 网络异常或平台限流 | 仅受影响的平台延后重试。重复请求会合并，手动刷新也遵守限流等待时间。 |
 
-解压便携包后双击 `QuotaDock.exe`。也可直接使用单文件 EXE。更新时可以继续使用原目录中的 `QuotaDock.ini`。
+这些间隔决定程序何时发起查询。额度变化何时显示还取决于平台记账速度和网络耗时。
 
-[下载 Windows 便携包 ZIP](https://github.com/Mangoboxdev/QuotaDock/releases/latest/download/QuotaDock-Portable-win64.zip) · [下载单文件 EXE](https://github.com/Mangoboxdev/QuotaDock/releases/latest/download/QuotaDock.exe) · [查看版本说明](https://github.com/Mangoboxdev/QuotaDock/releases/latest)
+### 没开 Codex 或 Antigravity，也能看额度吗？
 
-### 交互说明
+本机登录仍有效时，QuotaDock 可以直接查询云端。若已有同一账号的有效缓存，启动时会先显示上次读数，再在后台更新。**灰色额度条旁会标明缓存时间**。不同周期分别到期，到达重置时间后旧读数自动失效。
 
-- **悬停「三个点」**：弹出已接入订阅的总览卡片，移开后按自定义时间自动隐藏（默认 `0.5 秒`）。
-- **悬停单个圆环**：无焦点弹出该平台详情卡片。
-- **切换界面语言**。右键浮窗或托盘图标，在「语言 / Language」中选择简体中文或 English。选择会在下次启动时恢复。
-- **单击圆环 / 托盘图标**：展开或收起全部订阅总览（点击卡片右上角刷新图标可立即刷新）。
-- **按住拖动**：自由移动浮窗位置，靠近屏幕四边自动实时磁吸并记忆坐标。
-- **右键浮窗 / 右键托盘图标**：切换竖排/横排、85%/100%/120% 尺寸、深浅主题、显示订阅项（含「自动隐藏不可用项」）、自动收起秒数、建议用量白点、始终置顶、锁定位置、边缘吸附、开机自启。
+<p align="center">
+  <img src="docs/preview-cache.png" alt="Codex 已刷新，Antigravity 显示两小时前的灰色缓存，缺失周期显示暂无数据" width="352" />
+</p>
 
-### DeepSeek 日预算和周预算
+- 本地服务不可用且登录过期时，若检测到相应的 Antigravity CLI 登录，可在后台尝试运行 `agy usage --json`。无需专门安装 CLI。
+- 第一次使用、登录失效且没有缓存时，先登录对应客户端再刷新。想查看未连接的平台，可在「显示订阅项」中取消「自动隐藏不可用项」。
 
-- 右键打开「DeepSeek 预算」，可切换日预算、周预算或关闭预算提示，并分别填写人民币和美元金额。默认显示人民币日预算 ¥2.50，周预算预设 ¥50.50，美元预算可按需设置。
-- 按本地时间每日零点及周一零点开始新周期。白点表示按预算匀速消耗到此刻应剩的余额，绿色表示在建议进度内，橙色表示消耗偏快，红色表示已超预算。预算条右侧显示剩余预算和设定金额。
-- Harness 有累计费用时采用费用增量，只有余额时按余额变化估算。预算值前的 `≈` 表示估算或本周期记录不完整。记录随 `QuotaDock.ini` 保存，更换登录凭证时重新建立基线。
+## 读懂仪表
 
-## 支持平台与凭证自动识别（零手动配置）
+- **上下两段圆弧**分别表示短周期和长周期剩余额度。Cursor 对应 Auto 池和 API 池。单周期和余额使用一段圆弧。
+- **白点**表示按当前周期匀速使用时建议剩余的额度。彩条超过白点，说明还有余量。订阅剩余至少 30% 时显示绿色，10% 至 29% 显示橙色，低于 10% 显示红色。
+- **DeepSeek** 圆环下方显示整数余额。详情精确到分，同时显示剩余预算和设定金额。右键「DeepSeek 预算」可设置人民币或美元的日预算、周预算，也可关闭提示。
 
-所有凭证仅在本地内存读取并直接发往官方接口，绝不上传或写入日志：
+<details>
+<summary>DeepSeek 预算怎么算</summary>
+
+默认启用人民币日预算 ¥2.50，周预算预设 ¥50.50。按本地时间每日零点或周一零点进入新周期。白点表示到此刻建议剩余的余额，绿色表示在建议进度内，橙色表示消耗较快，红色表示已超预算。
+
+Harness 提供累计费用时，按费用增量统计消耗。只有余额时按余额变化估算。`≈` 表示估算或本周期记录不完整。更换登录凭证后重新建立基线。
+
+</details>
+
+## 浮窗和托盘
+
+| 操作 | 效果 |
+| --- | --- |
+| 单击浮窗或托盘图标 | 打开或收起总览。显示 5 个及以上平台时优先排成两列，窄屏会自动调整。 |
+| 拖动浮窗到屏幕边缘 | 吸附到任意一边并记住位置。支持多显示器与独立 DPI 缩放。 |
+| 开启贴边自动收起 | 鼠标移开后收成带状态点的[贴边细条](docs/preview_collapsed_edge.png)，靠近后展开。详情卡片默认在移开 0.5 秒后隐藏，两处时间可分别设置。 |
+| 右键浮窗或托盘图标 | 切换横竖排、深浅主题、简体中文或 English，也可设置置顶、锁定位置、开机自启和建议用量白点。 |
+
+## 支持的平台
+
+只需为想查看的平台准备登录或 API 密钥。下表列出程序会查找的本地来源和读取的指标。
 
 | 平台 | 自动识别来源 | 数据接口与指标 |
 | --- | --- | --- |
@@ -80,22 +118,26 @@ QuotaDock 是一款 Windows 便携额度浮窗。可以集中查看 Codex、Anti
 | **Kimi Code** | `~/.kimi/config.toml` + `~/.kimi/credentials/<name>.json` → `KIMI_CODE_API_KEY` | `api.kimi.com/coding/v1/usages`（5 小时 + 每周 + 每月） |
 | **MiniMax Code** *(默认隐藏，菜单勾选启用)* | `MINIMAX_API_KEY`（可选 `MINIMAX_API_HOST`）→ `~/.minimax/{config,credentials}.json` | `minimaxi.com` / `minimax.io` `coding_plan/remains`（5 小时 + 每周） |
 
-> 自动识别 Windows 系统代理（含 Clash / v2rayN / PAC 等）与 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量；本机回环 RPC 自动直连。
+程序会尝试读取 Windows 系统代理和 `HTTPS_PROXY` / `HTTP_PROXY`。本机回环请求直连。
 
-## 从源码编译
+## 本地数据与迁移
 
-需要 Windows + MinGW-w64（`gcc`、`windres`、`mingw32-make`）：
+- 配置、窗口位置和 DeepSeek 预算记录保存在 `QuotaDock.ini`。程序目录不可写时会改用 `%APPDATA%\QuotaDock`。右键「打开便携配置目录」可定位实际文件。
+- Codex 和 Antigravity 的额度快照使用 Windows DPAPI 加密，读取时校验账号。缓存中不保存登录令牌。退出程序后可删除 `QuotaDock-Codex.cache` 和 `QuotaDock-Antigravity.cache`。
+- 分享便携包时只需提供 EXE 和[使用说明](docs/使用说明.txt)。请勿分发个人 INI 或缓存。已开启自启的用户移动程序目录后，手动运行一次可修复登记路径。
+
+## 从源码构建
+
+使用 Windows 和 MinGW-w64，需提供 `gcc`、`windres` 和 `mingw32-make`。程序使用 C11、Win32、GDI+ 和 WinHTTP，读取 Cursor 数据时调用系统的 `winsqlite3.dll`。
 
 ```powershell
 mingw32-make -j4
-```
-
-运行单元测试：
-
-```powershell
 mingw32-make test
+mingw32-make preview
 ```
 
-## License
+可执行文件位于 `build/QuotaDock.exe`。`preview` 使用内置示例数据在 `build/preview/` 下离线生成界面截图。
+
+## 许可证
 
 [MIT](LICENSE)

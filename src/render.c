@@ -25,63 +25,38 @@ typedef struct {
     ARGB logo_muted;
     ARGB grip_dot;
     ARGB divider;
-    ARGB badge_bg;
     ARGB pace_fill;
     ARGB pace_outline;
     ARGB tone_neutral;
     ARGB tone_warning;
     ARGB tone_critical;
-    ARGB shadow_rgb;
 } ThemePalette;
 
-/* Exact OpenBot palette tokens from styles-DUp8OdU3.css */
+/* Neutral surfaces, one accent for usable quota. Keep text contrast in both themes. */
 static ThemePalette get_palette(bool dark, int opacity) {
-    ThemePalette p;
-    uint8_t bg_a = (uint8_t)opacity;
-    uint8_t card_a = (uint8_t)(opacity > 246 ? opacity : 246);
-    if (dark) {
-        p.bg_pill       = gdip_argb(bg_a, 24, 24, 26);       /* --openbot-bg-sidebar #1a1a1a */
-        p.bg_card       = gdip_argb(card_a, 30, 30, 32);     /* --openbot-bg-chrome-glass */
-        p.border_pill   = gdip_argb(34, 255, 255, 255);
-        p.border_card   = gdip_argb(36, 255, 255, 255);
-        p.hover_circle  = gdip_argb(24, 255, 255, 255);
-        p.track_ring    = gdip_argb(40, 255, 255, 255);      /* opacity ~0.15 */
-        p.track_bar     = gdip_argb(30, 255, 255, 255);
-        p.text_primary  = gdip_argb(255, 255, 255, 255);     /* #ffffff */
-        p.text_secondary= gdip_argb(255, 214, 214, 218);     /* #dcdcdc */
-        p.text_muted    = gdip_argb(255, 151, 151, 156);     /* #979797 */
-        p.logo_color    = gdip_argb(240, 242, 242, 245);
-        p.logo_muted    = gdip_argb(105, 190, 190, 198);
-        p.grip_dot      = gdip_argb(85, 255, 255, 255);
-        p.divider       = gdip_argb(22, 255, 255, 255);
-        p.badge_bg      = gdip_argb(24, 255, 255, 255);
-        p.pace_fill     = gdip_argb(255, 255, 255, 255);     /* Pure white pacing dot */
-        p.pace_outline  = gdip_argb(235, 16, 16, 18);        /* High-contrast halo */
-        p.shadow_rgb    = gdip_argb(0, 0, 0, 0);
-    } else {
-        p.bg_pill       = gdip_argb(bg_a, 246, 246, 248);    /* --openbot-bg-sidebar light */
-        p.bg_card       = gdip_argb(card_a, 252, 252, 253);
-        p.border_pill   = gdip_argb(36, 20, 20, 24);
-        p.border_card   = gdip_argb(38, 20, 20, 24);
-        p.hover_circle  = gdip_argb(18, 20, 20, 24);
-        p.track_ring    = gdip_argb(34, 20, 20, 24);
-        p.track_bar     = gdip_argb(26, 20, 20, 24);
-        p.text_primary  = gdip_argb(255, 22, 22, 26);
-        p.text_secondary= gdip_argb(255, 72, 72, 80);
-        p.text_muted    = gdip_argb(255, 128, 128, 136);
-        p.logo_color    = gdip_argb(235, 28, 28, 32);
-        p.logo_muted    = gdip_argb(95, 60, 60, 68);
-        p.grip_dot      = gdip_argb(72, 20, 20, 24);
-        p.divider       = gdip_argb(22, 20, 20, 24);
-        p.badge_bg      = gdip_argb(18, 20, 20, 24);
-        p.pace_fill     = gdip_argb(255, 255, 255, 255);
-        p.pace_outline  = gdip_argb(200, 28, 28, 34);
-        p.shadow_rgb    = gdip_argb(0, 18, 20, 26);
-    }
-    p.tone_neutral  = gdip_argb(255, 49, 207, 118);          /* --openbot-success #31cf76 */
-    p.tone_warning  = gdip_argb(255, 255, 148, 18);          /* --openbot-warning #ff9412 */
-    p.tone_critical = gdip_argb(255, 253, 47, 59);           /* --openbot-danger  #fd2f3b */
-    return p;
+    uint8_t alpha = (uint8_t)opacity;
+    uint8_t card = alpha < 251 ? 251 : alpha;
+    return (ThemePalette){
+        .bg_pill        = dark ? gdip_argb(alpha, 18, 24, 29) : gdip_argb(alpha, 250, 252, 252),
+        .bg_card        = dark ? gdip_argb(card, 23, 29, 35) : gdip_argb(card, 253, 254, 255),
+        .border_pill    = dark ? 0x35EBF5FF : 0x26142332,
+        .border_card    = dark ? 0x32EBF5FF : 0x20122230,
+        .hover_circle   = dark ? 0x1E82E5CB : 0x16007765,
+        .track_ring     = dark ? 0xFF39444C : 0xFFDDE5E6,
+        .track_bar      = dark ? 0xFF34414A : 0xFFE2E9EB,
+        .text_primary   = dark ? 0xFFF5F8FB : 0xFF14232F,
+        .text_secondary = dark ? 0xFFCCD5DD : 0xFF3D505D,
+        .text_muted     = dark ? 0xFF9EAFBD : 0xFF5A6B77,
+        .logo_color     = dark ? 0xFFF2F6F7 : 0xFF1A2B36,
+        .logo_muted     = dark ? 0xFF94A5B1 : 0xFF71838D,
+        .grip_dot       = dark ? 0xFF758795 : 0xFF92A2A9,
+        .divider        = dark ? 0x20CFDDEA : 0x1A223641,
+        .pace_fill      = 0xFFFFFFFF,
+        .pace_outline   = dark ? 0xFF152027 : 0xFF39525B,
+        .tone_neutral   = dark ? 0xFF58D7B1 : 0xFF00836C,
+        .tone_warning   = dark ? 0xFFFFBA60 : 0xFFAB5800,
+        .tone_critical  = dark ? 0xFFFF7D83 : 0xFFC23345
+    };
 }
 
 static ARGB tone_color(const ThemePalette *pal, UsageTone t) {
@@ -165,6 +140,14 @@ static GpFontFamily *create_ui_font_family(void);
 static void draw_text_aligned(GpGraphics *g, const wchar_t *text, GpFont *font,
                               REAL x, REAL y, REAL w, REAL h, ARGB col, INT align);
 
+static REAL ui_scale(UINT dpi, int percent) {
+    return (dpi ? (REAL)dpi / 96.0f : 1.0f) * ((REAL)percent / 100.0f);
+}
+
+static REAL dock_scale(const AppConfig *cfg, UINT dpi) {
+    return ui_scale(dpi, valid_scale_or(cfg->dock_scale_pct, DEFAULT_DOCK_SCALE_PCT));
+}
+
 static REAL fit_layout_scale(REAL scale, int width, int height, SIZE available) {
     if (available.cx > 0) scale = fminf(scale, (REAL)available.cx / width);
     if (available.cy > 0) scale = fminf(scale, (REAL)available.cy / height);
@@ -181,7 +164,7 @@ void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UI
     memset(out, 0, sizeof(*out));
     out->visible_count = quota_collect_shown_providers(cfg, snap, out->order);
 
-    const int pad = 9, grip = 16, cell = 42, gap = 5, tail = 8, broad = 52;
+    const int pad = 9, grip = 19, cell = 42, gap = 7, tail = 9, broad = 54;
     const bool horizontal = cfg->horizontal;
     int pill_len = grip;
     if (out->visible_count > 0) {
@@ -189,9 +172,7 @@ void render_calc_dock_layout(const AppConfig *cfg, const QuotaSnapshot *snap, UI
     }
     int width = (horizontal ? pill_len : broad) + pad * 2;
     int height = (horizontal ? broad : pill_len) + pad * 2;
-    REAL dpi_scale = (dpi > 0) ? (REAL)dpi / 96.0f : 1.0f;
-    REAL user_scale = (cfg->ring_scale_pct >= 80) ? (REAL)cfg->ring_scale_pct / 100.0f : 1.0f;
-    REAL s = fit_layout_scale(dpi_scale * user_scale, width, height, available);
+    REAL s = fit_layout_scale(dock_scale(cfg, dpi), width, height, available);
     out->scale = s;
     out->width = (int)lroundf(width * s);
     out->height = (int)lroundf(height * s);
@@ -269,7 +250,7 @@ static void draw_arc_gauge(GpGraphics *g, const ThemePalette *pal,
     bool visible = quota_window_is_displayable(win, now_secs);
     double remaining = visible ? 100.0 - win->used_percent : 0.0;
     ARGB color = tone_color(pal, quota_usage_tone(win->remaining_percent));
-    if (win->cached) color = (color & 0x00FFFFFFu) | 0x90000000u;
+    if (win->cached) color = pal->text_muted;
     double pace = show_pace && visible && !win->cached ? quota_pace_remaining_pct(win, now_secs) : -1.0;
     draw_progress_arc(g, pal, cx, cy, radius, stroke_w, remaining, color, pace,
                       scale, start_deg, full_sweep);
@@ -340,8 +321,7 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
     bool clipped = false;
     if (slide_edge != EDGE_NONE && slide_t > 0.001f) {
         REAL t = (slide_t > 1.0f) ? 1.0f : slide_t;
-        REAL dpi_s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
-        REAL peek = 6.0f * dpi_s;
+        REAL peek = 6.0f * dock_scale(cfg, dpi);
         REAL clip = (REAL)edge_clip_px;
         if (slide_edge == EDGE_LEFT) {
             if (clip < 0.0f) clip = 0.0f;
@@ -423,8 +403,8 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
         /* Split Top/Bottom Arcs:
            Top arc    = 5-hour rolling window (left 0% -> right 100%)
            Bottom arc = weekly (7d) window    (left 0% -> right 100%) */
-        REAL arc_r  = 17.2f * s;
-        REAL arc_sw = 3.0f * s;
+        REAL arc_r  = 17.5f * s;
+        REAL arc_sw = 2.8f * s;
 
         bool primary = quota_window_is_displayable(&pq->primary, now_secs);
         bool secondary = quota_window_is_displayable(&pq->secondary, now_secs);
@@ -451,7 +431,7 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
                 draw_arc_gauge(g, &pal, cx, cy, arc_r, arc_sw,
                                &pq->secondary, now_secs, cfg->show_pace_dots, s, DOCK_BOTTOM_ARC_START, DOCK_BOTTOM_ARC_SWEEP);
             }
-            svg_draw_provider_logo(g, pid, cx, cy, 15.8f * s, pal.logo_color);
+            svg_draw_provider_logo(g, pid, cx, cy, 16.5f * s, pal.logo_color);
             if (pq->is_balance_mode) {
                 draw_balance_amount(g, pq->balance_dial, cx, cy, cell_r, s, pal.text_primary);
             }
@@ -462,10 +442,10 @@ static void draw_dock_contents(GpGraphics *g, const AppConfig *cfg, const QuotaS
                 draw_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, DOCK_TOP_ARC_START, DOCK_TOP_ARC_SWEEP, 3);
                 draw_dashed_arc(g, pal.track_ring, cx, cy, arc_r, arc_sw, DOCK_BOTTOM_ARC_START, DOCK_BOTTOM_ARC_SWEEP, 6);
             }
-            svg_draw_provider_logo(g, pid, cx, cy, 15.8f * s, pal.logo_muted);
+            svg_draw_provider_logo(g, pid, cx, cy, 16.5f * s, pal.logo_muted);
 
             /* Subtle corner badge for explicit network error */
-            if (pq->state == STATE_ERROR) {
+            if (pq->state == STATE_ERROR && !pq->account_id) {
                 REAL er = 2.4f * s;
                 REAL ex = cx + arc_r * 0.72f;
                 REAL ey = cy + arc_r * 0.72f;
@@ -530,8 +510,9 @@ void render_dock_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot 
     if (mem_dc) DeleteDC(mem_dc);
 }
 
-void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int *out_w, int *out_h) {
-    REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
+void render_calc_collapsed_size(const AppConfig *cfg, DockEdge edge, int visible_count, UINT dpi,
+                                int *out_w, int *out_h) {
+    REAL s = dock_scale(cfg, dpi);
     int thin = (int)lroundf(14.0f * s);
     REAL base_span = 62.0f;
     REAL need_span = (REAL)visible_count * 8.5f + 22.0f;
@@ -546,7 +527,7 @@ void render_calc_collapsed_size(DockEdge edge, int visible_count, UINT dpi, int 
 }
 
 static ARGB provider_worst_tone_color(const ThemePalette *pal, const ProviderQuota *pq, double now_secs) {
-    if (!pq || pq->state == STATE_NO_AUTH || pq->state == STATE_LOADING) return pal->grip_dot;
+    if (!pq || pq->stale || pq->state == STATE_NO_AUTH || pq->state == STATE_LOADING) return pal->grip_dot;
     if (pq->state == STATE_ERROR) return pal->tone_critical;
     if (pq->is_balance_mode) return tone_color(pal, deepseek_budget_tone(&pq->deepseek_budget));
     bool primary = quota_window_is_displayable(&pq->primary, now_secs);
@@ -561,7 +542,7 @@ static ARGB provider_worst_tone_color(const ThemePalette *pal, const ProviderQuo
 static void draw_collapsed_tab_contents(GpGraphics *g, const AppConfig *cfg, const QuotaSnapshot *snap,
                                         const DockLayout *layout, DockEdge edge, UINT dpi,
                                         int tab_w, int tab_h) {
-    REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
+    REAL s = dock_scale(cfg, dpi);
     ThemePalette pal = get_palette(cfg->dark_theme, cfg->opacity);
 
     /* Alpha=1 invisible hover trigger cushion over the entire edge strip */
@@ -656,7 +637,7 @@ void render_collapsed_dock_to_window(HWND hwnd, const AppConfig *cfg, const Quot
 }
 
 /* ============================================================================
- * 2. POPUP DETAIL CARD (OpenBot .account-usage-popover)
+ * 2. OVERVIEW AND SINGLE-PROVIDER DETAILS
  * ============================================================================ */
 
 static int collect_card_providers(const AppConfig *cfg, const QuotaSnapshot *snap,
@@ -673,91 +654,74 @@ static bool show_deepseek_budget_row(const DeepSeekBudgetView *budget) {
     return budget->has_balance && budget->mode != DEEPSEEK_BUDGET_OFF;
 }
 
-static int count_provider_card_height_1x(const ProviderQuota *pq) {
-    /* Header row for provider */
-    int h = 24;
-    if (pq->state != STATE_OK || (!pq->is_balance_mode && !pq->primary.valid && !pq->secondary.valid)) {
-        h += 22; /* Single status message line */
-        return h;
-    }
-    if (pq->is_balance_mode) {
-        return h + 22 + (show_deepseek_budget_row(&pq->deepseek_budget) ? 22 : 0);
-    }
-    if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
-        h += pq->group_count * (18 + 2 * 22);
-    } else {
-        if (pq->primary.valid)   h += 22;
-        if (pq->secondary.valid) h += 22;
-        for (int g = 0; g < pq->group_count; g++) {
-            if (pq->groups[g].secondary.valid) h += 22;
-        }
-    }
-    return h;
+enum {
+    CARD_PAD = 10, CARD_SINGLE = 378, CARD_DOUBLE = 756, CARD_MARGIN = 18,
+    CARD_HEADER = 56, DETAIL_HEADER = 64, SECTION_GAP = 17, SECTION_TITLE = 28,
+    GROUP_TITLE = 22, SUMMARY_ROW = 25, DETAIL_ROW = 52, FOOTER = 43
+};
+
+static int section_height(const ProviderQuota *q, bool detail) {
+    int title = detail ? 0 : SECTION_TITLE;
+    if (q->state != STATE_OK || (!q->is_balance_mode && !q->primary.valid && !q->secondary.valid))
+        return title + SUMMARY_ROW;
+    int row = detail ? DETAIL_ROW : SUMMARY_ROW;
+    if (q->is_balance_mode)
+        return title + row * (1 + show_deepseek_budget_row(&q->deepseek_budget));
+    if (q->id == PROV_ANTIGRAVITY && q->group_count)
+        return title + q->group_count * (GROUP_TITLE + 2 * row);
+    int count = q->primary.valid + q->secondary.valid;
+    for (int i = 0; i < q->group_count; i++) count += q->groups[i].secondary.valid;
+    return title + row * count;
 }
 
-/* Split providers greedily into 2 visually balanced columns when overview has >= 5 items */
-static void split_card_columns(const QuotaSnapshot *snap, const ProviderId *list, int count,
-                               ProviderId col_l[PROV_COUNT], int *nl,
-                               ProviderId col_r[PROV_COUNT], int *nr,
-                               int *hl_out, int *hr_out) {
-    *nl = 0; *nr = 0;
-    int hl = 0, hr = 0;
+/* Measurement and painting share the exact same order, heights and column split. */
+typedef struct {
+    ProviderId ids[PROV_COUNT];
+    int count;
+    int height;
+} CardColumn;
+
+static int arrange_columns(const QuotaSnapshot *snap, const ProviderId *ids, int count,
+                           bool detail, bool two, CardColumn columns[2]) {
     for (int i = 0; i < count; i++) {
-        int ph = count_provider_card_height_1x(&snap->providers[list[i]]);
-        if (hl <= hr) {
-            if (*nl > 0) hl += 12;
-            col_l[(*nl)++] = list[i];
-            hl += ph;
-        } else {
-            if (*nr > 0) hr += 12;
-            col_r[(*nr)++] = list[i];
-            hr += ph;
-        }
+        CardColumn *c = &columns[two && columns[1].height < columns[0].height];
+        if (c->count) c->height += SECTION_GAP;
+        c->ids[c->count++] = ids[i];
+        c->height += section_height(&snap->providers[ids[i]], detail);
     }
-    if (hl_out) *hl_out = hl;
-    if (hr_out) *hr_out = hr;
+    return columns[0].height > columns[1].height ? columns[0].height : columns[1].height;
 }
 
 void render_calc_card_layout(const AppConfig *cfg, const QuotaSnapshot *snap,
                              int focus_provider, UINT dpi, SIZE available, CardLayout *out) {
-    memset(out, 0, sizeof(*out));
-    REAL s = (dpi > 0) ? ((REAL)dpi / 96.0f) : 1.0f;
-
+    *out = (CardLayout){0};
+    REAL s = ui_scale(dpi, valid_scale_or(cfg->card_scale_pct, DEFAULT_CARD_SCALE_PCT));
     ProviderId list[PROV_COUNT];
     int count = collect_card_providers(cfg, snap, focus_provider, list);
-    bool two_col = (focus_provider < 0 && count >= 5);
-
-    int shadow_pad = 10;
-    int card_w_1x  = two_col ? 672 : 344;
-    int inner_h_1x = 12 + 28 + 8; /* top pad + header + divider */
-
-    if (two_col) {
-        ProviderId col_l[PROV_COUNT], col_r[PROV_COUNT];
-        int nl = 0, nr = 0, hl = 0, hr = 0;
-        split_card_columns(snap, list, count, col_l, &nl, col_r, &nr, &hl, &hr);
-        inner_h_1x += (hl > hr) ? hl : hr;
-    } else {
-        for (int i = 0; i < count; i++) {
-            inner_h_1x += count_provider_card_height_1x(&snap->providers[list[i]]);
-            if (i + 1 < count) inner_h_1x += 12; /* gap + subtle divider */
+    bool detail = focus_provider >= 0 && count == 1;
+    bool two = !detail && count >= 5;
+    int head = detail ? DETAIL_HEADER : CARD_HEADER;
+    CardColumn columns[2] = {0};
+    int height = arrange_columns(snap, list, count, detail, two, columns);
+    if (two && available.cx > 0 && available.cx < (CARD_DOUBLE + 2 * CARD_PAD) * s) {
+        CardColumn single[2] = {0};
+        int tall = arrange_columns(snap, list, count, false, false, single);
+        if (fit_layout_scale(s, CARD_SINGLE + 2 * CARD_PAD, head + tall + FOOTER + 2 * CARD_PAD, available) >
+            fit_layout_scale(s, CARD_DOUBLE + 2 * CARD_PAD, head + height + FOOTER + 2 * CARD_PAD, available)) {
+            two = false;
+            height = tall;
         }
     }
-    inner_h_1x += 22 + 10; /* body message or legend, plus bottom pad */
-    if (count > 0) inner_h_1x += 8; /* divider above the legend */
-
-    s = fit_layout_scale(s, card_w_1x + shadow_pad * 2, inner_h_1x + shadow_pad * 2, available);
+    int width = (two ? CARD_DOUBLE : CARD_SINGLE) + 2 * CARD_PAD;
+    height = head + (count ? height + FOOTER : 51) + 2 * CARD_PAD;
+    s = fit_layout_scale(s, width, height, available);
     out->scale = s;
-    out->width  = (int)lroundf((card_w_1x + shadow_pad * 2) * s);
-    out->height = (int)lroundf((inner_h_1x + shadow_pad * 2) * s);
-
-    /* Refresh button hit rect at top-right of card header */
-    REAL rx = (shadow_pad + card_w_1x - 12 - 22) * s;
-    REAL ry = (shadow_pad + 12) * s;
-    REAL rs = 22.0f * s;
-    out->refresh_btn_rect.left   = (LONG)floorf(rx);
-    out->refresh_btn_rect.top    = (LONG)floorf(ry);
-    out->refresh_btn_rect.right  = (LONG)ceilf(rx + rs);
-    out->refresh_btn_rect.bottom = (LONG)ceilf(ry + rs);
+    out->two_columns = two;
+    out->width = (int)lroundf(width * s);
+    out->height = (int)lroundf(height * s);
+    int x = width - CARD_PAD - 13 - 30;
+    int y = CARD_PAD + (head - 30) / 2 - 2;
+    out->refresh_btn_rect = scale_rect((RECT){x, y, x + 30, y + 30}, s);
 }
 
 static GpFontFamily *create_ui_font_family(void) {
@@ -790,7 +754,7 @@ static void draw_text_aligned(GpGraphics *g, const wchar_t *text, GpFont *font,
 static void draw_progress_bar(GpGraphics *g, const ThemePalette *pal, ARGB fill_col,
                               double remaining_pct, double marker_pct, REAL bar_x, REAL bar_w,
                               REAL y, REAL row_h, REAL s) {
-    REAL bar_h = 5.0f * s;
+    REAL bar_h = 5.5f * s;
     REAL bar_y = y + (row_h - bar_h) * 0.5f;
     REAL bar_r = bar_h * 0.5f;
 
@@ -805,404 +769,325 @@ static void draw_progress_bar(GpGraphics *g, const ThemePalette *pal, ARGB fill_
     if (marker_pct >= 0.0) {
         double pace_1pct = fmin(100.0, floor(marker_pct + 0.5));
         REAL px = bar_x + bar_w * (REAL)(pace_1pct / 100.0);
-        REAL pw = 2.6f * s;
-        REAL ph = 10.0f * s;
-        REAL py = y + (row_h - ph) * 0.5f;
-        fill_round_rect(g, px - pw * 0.5f - 1.0f * s, py - 1.0f * s,
-                        pw + 2.0f * s, ph + 2.0f * s, (pw + 2.0f * s) * 0.5f, pal->pace_outline);
-        fill_round_rect(g, px - pw * 0.5f, py, pw, ph, pw * 0.5f, pal->pace_fill);
+        REAL cy = y + row_h * 0.5f;
+        REAL r = 3.05f * s, halo = r + 0.95f * s;
+        fill_round_rect(g, px - halo, cy - halo, 2 * halo, 2 * halo, halo, pal->pace_outline);
+        fill_round_rect(g, px - r, cy - r, 2 * r, 2 * r, r, pal->pace_fill);
     }
 }
 
-static REAL quota_label_width(REAL scale) {
-    return (ui_get_language() == UI_LANGUAGE_ENGLISH ? 92.0f : 64.0f) * scale;
-}
+typedef struct {
+    GpGraphics *g;
+    GpFont *title, *name, *label, *value, *small;
+    ThemePalette pal;
+    REAL s;
+    double now;
+    bool detail;
+    bool pace;
+    bool has_marker;
+    bool has_countdown;
+    bool provider_cached;
+} CardPaint;
 
-static void draw_window_bar_row(GpGraphics *g, const ThemePalette *pal,
-                                GpFont *font_sm, GpFont *font_sm_bold,
-                                const QuotaWindow *w, double now_secs, bool show_pace,
-                                REAL left_x, REAL content_w, REAL y, REAL row_h, REAL s) {
-    REAL lbl_w = quota_label_width(s);
-    REAL pct_w = 38.0f * s;
-    REAL rst_w = 58.0f * s;
-    REAL gap   = 7.0f * s;
-    REAL bar_x = left_x + lbl_w + gap;
-    REAL bar_w = fmaxf(30.0f * s, content_w - lbl_w - pct_w - rst_w - gap * 3.0f);
-
-    wchar_t label[MAX_LABEL_LEN];
-    draw_text_aligned(g, ui_provider_text(w->label, label, ARRAYSIZE(label)),
-                      font_sm, left_x, y, lbl_w, row_h, pal->text_muted, StringAlignmentNear);
-    UsageTone tone = quota_usage_tone(w->remaining_percent);
-    ARGB fill_col = tone_color(pal, tone);
-    double marker = show_pace ? quota_pace_remaining_pct(w, now_secs) : -1.0;
-    draw_progress_bar(g, pal, fill_col, 100.0 - w->used_percent, marker, bar_x, bar_w, y, row_h, s);
-
-    /* 3. Remaining percent (or "不限量" when unlimited) */
-    wchar_t pct_buf[24];
-    if (w->extra[0] && wcscmp(w->extra, L"不限量") == 0) {
-        wcsncpy(pct_buf, ui_text(L"不限量", L"∞"), 23);
-        pct_buf[23] = L'\0';
+static void draw_metric(CardPaint *c, const wchar_t *label, const wchar_t *value,
+                        const wchar_t *reset, double remaining, double pace, UsageTone tone,
+                        bool cached, REAL x, REAL y, REAL width) {
+    const ThemePalette *p = &c->pal;
+    REAL s = c->s, gap = 8 * s;
+    REAL label_width = (ui_get_language() == UI_LANGUAGE_ENGLISH ? 94 : 64) * s;
+    ARGB bar = cached ? p->text_muted : tone_color(p, tone);
+    ARGB number = cached ? p->text_secondary : tone == TONE_NEUTRAL ? p->text_primary : bar;
+    if (cached || !c->pace) pace = -1.0;
+    if (pace >= 0.0) c->has_marker = true;
+    if (c->detail) {
+        /* A full-width scale leaves space for the reset and large numeric value. */
+        draw_text_aligned(c->g, label, c->label, x, y, label_width, 29 * s, p->text_secondary, StringAlignmentNear);
+        REAL right = reset ? 100 * s : 208 * s;
+        draw_text_aligned(c->g, value, c->value, x + width - right, y, right, 29 * s,
+                          number, StringAlignmentFar);
+        if (reset) draw_text_aligned(c->g, reset, c->small, x + label_width, y, width - right - label_width,
+                                     29 * s, p->text_muted, StringAlignmentNear);
+        draw_progress_bar(c->g, p, bar, remaining, pace, x, width, y + 29 * s, 12 * s, s);
     } else {
-        _snwprintf(pct_buf, 24, L"%d%%", w->remaining_percent);
-        pct_buf[23] = L'\0';
+        REAL h = SUMMARY_ROW * s;
+        REAL amount = reset ? 47 * s : 124 * s;
+        REAL time = reset ? 77 * s : 0;
+        REAL bar_x = x + label_width + gap;
+        REAL value_x = x + width - amount - time;
+        draw_text_aligned(c->g, label, c->label, x, y, label_width, h, p->text_secondary, StringAlignmentNear);
+        draw_progress_bar(c->g, p, bar, remaining, pace, bar_x, value_x - gap - bar_x, y, h, s);
+        draw_text_aligned(c->g, value, c->value, value_x, y, amount, h, number, StringAlignmentFar);
+        if (reset) draw_text_aligned(c->g, reset, c->label, x + width - time, y, time, h,
+                                     p->text_muted, StringAlignmentFar);
     }
-    ARGB pct_col = (tone == TONE_NEUTRAL) ? pal->text_primary : fill_col;
-    draw_text_aligned(g, pct_buf, font_sm_bold, bar_x + bar_w + gap, y, pct_w, row_h, pct_col, StringAlignmentFar);
+}
 
-    /* 4. Reset countdown */
-    wchar_t rst_buf[32] = {0};
-    if (w->cached) {
-        wcscpy(rst_buf, ui_text(L"缓存", L"Cached"));
+static void draw_window_row(CardPaint *c, const QuotaWindow *w, const wchar_t *fallback,
+                            REAL x, REAL y, REAL width) {
+    wchar_t label[64], percentage[24], reset[64] = {0};
+    if (!quota_window_is_displayable(w, c->now)) {
+        draw_metric(c, fallback, L"—", ui_text(L"暂无数据", L"No data"),
+                    0, -1, TONE_NEUTRAL, true, x, y, width);
+        return;
+    }
+    if (!wcscmp(w->extra, L"不限量")) wcscpy(percentage, ui_text(L"不限量", L"∞"));
+    else _snwprintf(percentage, ARRAYSIZE(percentage), L"%d%%", w->remaining_percent);
+    if (w->cached && !c->provider_cached) {
+        wcscpy(reset, ui_text(L"缓存", L"Cached"));
     } else if (w->resets_at > 0.0) {
-        format_reset_countdown(w->resets_at, now_secs, rst_buf, 32);
+        wchar_t countdown[32];
+        format_reset_countdown(w->resets_at, c->now, countdown, ARRAYSIZE(countdown));
+        if (c->detail && w->resets_at > c->now)
+            _snwprintf(reset, ARRAYSIZE(reset), ui_text(L"%ls后重置", L"Resets in %ls"), countdown);
+        else wcscpy(reset, countdown);
+        c->has_countdown = true;
     } else if (w->remaining_percent >= 100) {
-        wcsncpy(rst_buf, ui_text(L"满额", L"Full"), 31);
+        wcscpy(reset, ui_text(L"满额", L"Full"));
     }
-    draw_text_aligned(g, rst_buf, font_sm, bar_x + bar_w + gap + pct_w + gap, y, rst_w, row_h, pal->text_muted, StringAlignmentFar);
+    const wchar_t *caption = !wcscmp(w->label, L"5小时") ? ui_text(L"5 小时", L"5 hours") :
+                             ui_provider_text(w->label, label, ARRAYSIZE(label));
+    draw_metric(c, caption, percentage, reset,
+                100 - w->used_percent, quota_pace_remaining_pct(w, c->now),
+                quota_usage_tone(w->remaining_percent), w->cached, x, y, width);
 }
 
-static REAL draw_deepseek_rows(GpGraphics *g, const ThemePalette *pal, bool show_pace,
-                               GpFont *font_sm, GpFont *font_sm_bold, const ProviderQuota *pq,
-                               REAL left_x, REAL content_w, REAL y, REAL s) {
-    const DeepSeekBudgetView *budget = &pq->deepseek_budget;
-    const REAL row_h = 21.0f * s, label_w = quota_label_width(s), amount_w = 103.0f * s, gap = 7.0f * s;
-    REAL bar_x = left_x + label_w + gap;
-    REAL bar_w = fmaxf(30.0f * s, content_w - label_w - amount_w - gap * 2.0f);
-    REAL amount_x = bar_x + bar_w + gap;
-    UsageTone tone = deepseek_budget_tone(budget);
-    ARGB fill = tone_color(pal, tone);
-    ARGB amount_color = tone == TONE_NEUTRAL ? pal->text_primary : fill;
-    double marker = show_pace && budget->has_budget ? budget->marker_pct : -1.0;
-
-    draw_text_aligned(g, ui_text(L"余额", L"Balance"), font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
-    draw_progress_bar(g, pal, fill, budget->balance_pct, marker, bar_x, bar_w, y, row_h, s);
-    draw_text_aligned(g, pq->balance_primary, font_sm_bold, amount_x, y, amount_w, row_h, amount_color, StringAlignmentFar);
-    y += 22.0f * s;
-
-    if (!show_deepseek_budget_row(budget)) return y;
-
-    const wchar_t *label = budget->mode == DEEPSEEK_BUDGET_DAILY ? ui_text(L"日预算", L"Daily budget") : ui_text(L"周预算", L"Weekly budget");
-    draw_text_aligned(g, label, font_sm, left_x, y, label_w, row_h, pal->text_muted, StringAlignmentNear);
-    if (budget->has_budget) {
-        int64_t limit = budget->spent_cents + budget->remaining_cents;
-        double remaining_pct = limit > 0 ? 100.0 * (double)budget->remaining_cents / (double)limit : 0.0;
-        const wchar_t *symbol = deepseek_currency_symbol(pq->deepseek_wallet.displayed_currency);
-        wchar_t amount[64];
+static void draw_wallet(CardPaint *c, const ProviderQuota *q, REAL x, REAL y, REAL width) {
+    const DeepSeekBudgetView *b = &q->deepseek_budget;
+    UsageTone tone = deepseek_budget_tone(b);
+    draw_metric(c, ui_text(L"余额", L"Balance"), q->balance_primary, NULL, b->balance_pct,
+                b->has_budget ? b->marker_pct : -1, tone, q->stale, x, y, width);
+    if (!show_deepseek_budget_row(b)) return;
+    const wchar_t *label = b->mode == DEEPSEEK_BUDGET_DAILY ?
+        ui_text(L"日预算", L"Daily budget") : ui_text(L"周预算", L"Weekly budget");
+    wchar_t amount[64];
+    double pct = 0;
+    if (b->has_budget) {
+        int64_t limit = b->spent_cents + b->remaining_cents;
+        if (limit > 0) pct = 100.0 * (double)b->remaining_cents / (double)limit;
         _snwprintf(amount, ARRAYSIZE(amount), L"%ls%ls%ls%.2f / %.2f",
-                   budget->estimated || budget->partial ? L"≈" : L"",
-                   budget->over_budget ? L"−" : L"", symbol,
-                   fabs(budget->remaining_cents / 100.0), limit / 100.0);
-        draw_progress_bar(g, pal, fill, remaining_pct, -1.0, bar_x, bar_w, y, row_h, s);
-        draw_text_aligned(g, amount, font_sm_bold, amount_x, y, amount_w, row_h, amount_color, StringAlignmentFar);
-    } else {
-        draw_progress_bar(g, pal, fill, 0.0, -1.0, bar_x, bar_w, y, row_h, s);
-        draw_text_aligned(g, ui_text(L"未设置", L"Not set"), font_sm, amount_x, y, amount_w, row_h, pal->text_muted, StringAlignmentFar);
-    }
-    return y + 22.0f * s;
+                   b->estimated || b->partial ? L"≈" : L"", b->over_budget ? L"−" : L"",
+                   deepseek_currency_symbol(q->deepseek_wallet.displayed_currency),
+                   fabs(b->remaining_cents / 100.0), limit / 100.0);
+    } else wcscpy(amount, ui_text(L"未设置", L"Not set"));
+    draw_metric(c, label, amount, NULL, pct, -1, tone, q->stale, x,
+                y + (c->detail ? DETAIL_ROW : SUMMARY_ROW) * c->s, width);
 }
 
-static REAL draw_provider_section(GpGraphics *g, const ThemePalette *pal, const AppConfig *cfg,
-                                  GpFont *font_prov, GpFont *font_sm, GpFont *font_sm_bold, GpFont *font_xs,
-                                  const ProviderQuota *pq, double now_secs,
-                                  REAL col_x, REAL col_w, REAL y, REAL s) {
-    /* Provider header row */
-    svg_draw_provider_logo(g, pq->id, col_x + 8.0f * s, y + 11.0f * s, 14.5f * s,
-                           (pq->state == STATE_OK) ? pal->logo_color : pal->logo_muted);
+static const wchar_t *provider_info(const ProviderQuota *q, wchar_t buffer[64]) {
+    if (q->state == STATE_LOADING) return ui_text(L"正在连接", L"Connecting");
+    if (q->state == STATE_NO_AUTH) return ui_text(L"等待登录", L"Waiting for sign-in");
+    if (q->state == STATE_ERROR) return ui_text(L"等待同步", L"Waiting for sync");
+    if (q->id == PROV_ANTIGRAVITY && !_wcsicmp(q->plan_label, L"Antigravity")) return L"Google AI";
+    return ui_provider_text(q->plan_label, buffer, 64);
+}
 
-    const wchar_t *pname = provider_card_title(pq->id);
-    draw_text_aligned(g, pname, font_prov, col_x + 22.0f * s, y, col_w - 116.0f * s, 22.0f * s,
-                      pal->text_primary, StringAlignmentNear);
-
-    /* Right-side plan badge or state pill */
-    if (pq->state == STATE_OK && pq->plan_label[0]) {
-        const wchar_t *badge = pq->plan_label;
-        if (pq->id == PROV_ANTIGRAVITY && _wcsicmp(badge, L"Antigravity") == 0) {
-            badge = L"Google AI";
-        }
-        wchar_t badge_text[64];
-        draw_text_aligned(g, ui_provider_text(badge, badge_text, ARRAYSIZE(badge_text)),
-                          font_xs, col_x + col_w - 94.0f * s, y, 94.0f * s, 22.0f * s,
-                          pal->text_muted, StringAlignmentFar);
-    } else if (pq->state == STATE_NO_AUTH) {
-        draw_text_aligned(g, ui_text(L"未登录", L"Signed out"), font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
-                          pal->text_muted, StringAlignmentFar);
-    } else if (pq->state == STATE_ERROR) {
-        draw_text_aligned(g, ui_text(L"读取失败", L"Read error"), font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
-                          pal->tone_critical, StringAlignmentFar);
-    } else if (pq->state == STATE_LOADING) {
-        draw_text_aligned(g, ui_text(L"加载中", L"Loading"), font_xs, col_x + col_w - 70.0f * s, y, 70.0f * s, 22.0f * s,
-                          pal->text_muted, StringAlignmentFar);
+static void update_label(wchar_t text[64], time_t at, bool stale, double now) {
+    if (!at) return;
+    double age = now - (double)at;
+    if (age < 60 && !stale) {
+        wcscpy(text, ui_text(L"刚刚更新", L"Just updated"));
+    } else if (age >= 86400) {
+        _snwprintf(text, 64, stale ? ui_text(L"%d 天前的缓存", L"Cached %dd ago") :
+            ui_text(L"%d 天前更新", L"Updated %dd ago"), (int)(age / 86400));
+    } else if (age >= 3600) {
+        _snwprintf(text, 64, stale ? ui_text(L"%d 小时前的缓存", L"Cached %dh ago") :
+            ui_text(L"%d 小时前更新", L"Updated %dh ago"), (int)(age / 3600));
+    } else {
+        wchar_t hm[16] = {0};
+        format_clock_hm(at, hm, ARRAYSIZE(hm));
+        _snwprintf(text, 64, stale ? ui_text(L"缓存于 %ls", L"Cached %ls") :
+            ui_text(L"%ls 更新", L"Updated %ls"), hm);
     }
+}
 
-    y += 24.0f * s;
-
-    REAL sub_x = col_x + 22.0f * s;
-    REAL sub_w = col_w - 22.0f * s;
-
-    if (pq->state != STATE_OK || (!pq->is_balance_mode && !pq->primary.valid && !pq->secondary.valid)) {
+static void draw_provider_section(CardPaint *c, const ProviderQuota *q, REAL x, REAL y, REAL width) {
+    c->provider_cached = q->stale;
+    REAL s = c->s, row = (c->detail ? DETAIL_ROW : SUMMARY_ROW) * s;
+    const ThemePalette *p = &c->pal;
+    if (!c->detail) {
+        wchar_t info[64] = {0};
+        const wchar_t *status = provider_info(q, info);
+        if (q->stale) {
+            update_label(info, q->last_updated, true, c->now);
+            status = info;
+        }
+        svg_draw_provider_logo(c->g, q->id, x + 9 * s, y + 13 * s, 17 * s,
+                               q->state == STATE_OK ? p->logo_color : p->logo_muted);
+        draw_text_aligned(c->g, provider_card_title(q->id), c->name, x + 25 * s, y, width - 160 * s,
+                          26 * s, p->text_primary, StringAlignmentNear);
+        draw_text_aligned(c->g, status, c->small, x + width - 135 * s, y, 135 * s, 26 * s,
+                          p->text_muted, StringAlignmentFar);
+        y += SECTION_TITLE * s;
+        x += 25 * s;
+        width -= 25 * s;
+    }
+    if (q->state != STATE_OK || (!q->is_balance_mode && !q->primary.valid && !q->secondary.valid)) {
         wchar_t localized[MAX_STATUS_LEN];
-        const wchar_t *msg = pq->status_msg[0] ? ui_provider_text(pq->status_msg, localized, ARRAYSIZE(localized))
-                                              : ui_text(L"暂无可用配额数据", L"No quota data available");
-        draw_text_aligned(g, msg, font_xs, sub_x, y, sub_w, 20.0f * s, pal->text_muted, StringAlignmentNear);
-        y += 22.0f * s;
-    } else if (pq->is_balance_mode) {
-        y = draw_deepseek_rows(g, pal, cfg->show_pace_dots, font_sm, font_sm_bold, pq, sub_x, sub_w, y, s);
-    } else if (pq->id == PROV_ANTIGRAVITY && pq->group_count > 0) {
-        for (int gi = 0; gi < pq->group_count; gi++) {
-            const QuotaGroup *gr = &pq->groups[gi];
-            wchar_t group[MAX_LABEL_LEN];
-            draw_text_aligned(g, ui_provider_text(gr->name, group, ARRAYSIZE(group)), font_xs, sub_x, y, sub_w, 17.0f * s,
-                              pal->text_secondary, StringAlignmentNear);
-            y += 18.0f * s;
-            const QuotaWindow *windows[] = {&gr->primary, &gr->secondary};
-            const wchar_t *labels[] = {ui_text(L"5小时", L"5 hours"), ui_text(L"每周", L"Weekly")};
-            for (size_t i = 0; i < ARRAYSIZE(windows); i++) {
-                if (quota_window_is_displayable(windows[i], now_secs)) {
-                    draw_window_bar_row(g, pal, font_sm, font_sm_bold, windows[i], now_secs,
-                                        cfg->show_pace_dots && !windows[i]->cached, sub_x, sub_w, y, 21.0f * s, s);
-                } else {
-                    REAL label_w = quota_label_width(s);
-                    REAL bar_offset = label_w + 7.0f * s;
-                    draw_text_aligned(g, labels[i], font_sm, sub_x, y, label_w, 21.0f * s,
-                                      pal->text_muted, StringAlignmentNear);
-                    draw_text_aligned(g, ui_text(L"暂无数据", L"No data"), font_sm, sub_x + bar_offset, y,
-                                      sub_w - bar_offset, 21.0f * s, pal->text_muted, StringAlignmentNear);
-                }
-                y += 22.0f * s;
-            }
+        const wchar_t *msg = q->status_msg[0] ? ui_provider_text(q->status_msg, localized, ARRAYSIZE(localized)) :
+            ui_text(L"等待下一次同步", L"Waiting for the next update");
+        draw_text_aligned(c->g, msg, c->small, x, y, width, SUMMARY_ROW * s, p->text_secondary, StringAlignmentNear);
+    } else if (q->is_balance_mode) {
+        draw_wallet(c, q, x, y, width);
+    } else if (q->id == PROV_ANTIGRAVITY && q->group_count) {
+        for (int i = 0; i < q->group_count; ++i) {
+            const QuotaGroup *group = &q->groups[i];
+            wchar_t label[MAX_LABEL_LEN];
+            draw_text_aligned(c->g, ui_provider_text(group->name, label, ARRAYSIZE(label)), c->small,
+                              x, y, width, GROUP_TITLE * s, p->text_muted, StringAlignmentNear);
+            y += GROUP_TITLE * s;
+            draw_window_row(c, &group->primary, ui_text(L"5 小时", L"5 hours"), x, y, width);
+            y += row;
+            draw_window_row(c, &group->secondary, ui_text(L"每周", L"Weekly"), x, y, width);
+            y += row;
         }
     } else {
-        if (pq->primary.valid) {
-            draw_window_bar_row(g, pal, font_sm, font_sm_bold, &pq->primary, now_secs,
-                                cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-            y += 22.0f * s;
+        if (q->primary.valid) {
+            draw_window_row(c, &q->primary, q->primary.label, x, y, width);
+            y += row;
         }
-        if (pq->secondary.valid) {
-            draw_window_bar_row(g, pal, font_sm, font_sm_bold, &pq->secondary, now_secs,
-                                cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-            y += 22.0f * s;
+        if (q->secondary.valid) {
+            draw_window_row(c, &q->secondary, q->secondary.label, x, y, width);
+            y += row;
         }
-        for (int gi = 0; gi < pq->group_count; gi++) {
-            if (pq->groups[gi].secondary.valid) {
-                draw_window_bar_row(g, pal, font_sm, font_sm_bold, &pq->groups[gi].secondary, now_secs,
-                                    cfg->show_pace_dots, sub_x, sub_w, y, 21.0f * s, s);
-                y += 22.0f * s;
-            }
+        for (int i = 0; i < q->group_count; i++) {
+            const QuotaWindow *w = &q->groups[i].secondary;
+            if (!w->valid) continue;
+            draw_window_row(c, w, w->label, x, y, width);
+            y += row;
         }
     }
-    return y;
 }
 
 static void draw_card_contents(GpGraphics *g, const AppConfig *cfg, const QuotaSnapshot *snap,
                                int focus_provider, const CardLayout *layout, bool hover_refresh) {
+    ProviderId ids[PROV_COUNT];
+    int count = collect_card_providers(cfg, snap, focus_provider, ids);
+    const ProviderQuota *focus = focus_provider >= 0 && count ? &snap->providers[ids[0]] : NULL;
     REAL s = layout->scale;
     ThemePalette pal = get_palette(cfg->dark_theme, cfg->opacity);
-    double now_secs = now_unix_secs();
-
-    GdipGraphicsClear(g, 0x00000000);
+    CardPaint c = {.g = g, .s = s, .pal = pal, .now = now_unix_secs(),
+                   .detail = focus != NULL, .pace = cfg->show_pace_dots};
+    GdipGraphicsClear(g, 0);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
     GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
     GdipSetCompositingQuality(g, CompositingQualityHighQuality);
+    REAL pad = CARD_PAD * s, radius = 16 * s;
+    REAL cw = layout->width - 2 * pad, ch = layout->height - 2 * pad;
+    draw_soft_shadow(g, pad, pad, cw, ch, radius, s, cfg->dark_theme);
+    fill_round_rect(g, pad, pad, cw, ch, radius, pal.bg_card);
+    stroke_round_rect(g, pad + 0.5f, pad + 0.5f, cw - 1, ch - 1, radius - 0.5f, 1, pal.border_card);
 
-    REAL pad = 10.0f * s;
-    REAL cx = pad;
-    REAL cy = pad;
-    REAL cw = (REAL)layout->width - pad * 2.0f;
-    REAL ch = (REAL)layout->height - pad * 2.0f;
-    REAL rad = 12.0f * s;
-
-    draw_soft_shadow(g, cx, cy, cw, ch, rad, s, cfg->dark_theme);
-    fill_round_rect(g, cx, cy, cw, ch, rad, pal.bg_card);
-    stroke_round_rect(g, cx + 0.5f, cy + 0.5f, cw - 1.0f, ch - 1.0f, rad - 0.5f, 1.0f, pal.border_card);
-
-    GpFontFamily *fam = create_ui_font_family();
-    GpFont *font_title   = NULL;
-    GpFont *font_prov    = NULL;
-    GpFont *font_sm      = NULL;
-    GpFont *font_sm_bold = NULL;
-    GpFont *font_xs      = NULL;
-    if (fam) {
-        GdipCreateFont(fam, 13.0f * s, FontStyleBold,    UnitPixel, &font_title);
-        GdipCreateFont(fam, 12.2f * s, FontStyleBold,    UnitPixel, &font_prov);
-        GdipCreateFont(fam, 11.2f * s, FontStyleRegular, UnitPixel, &font_sm);
-        GdipCreateFont(fam, 11.2f * s, FontStyleBold,    UnitPixel, &font_sm_bold);
-        GdipCreateFont(fam, 10.2f * s, FontStyleRegular, UnitPixel, &font_xs);
+    GpFontFamily *fam = create_ui_font_family(), *latin = NULL;
+    GdipCreateFontFamilyFromName(L"Segoe UI", NULL, &latin);
+    GpFontFamily *ui = latin && ui_get_language() == UI_LANGUAGE_ENGLISH ? latin : fam;
+    if (ui) {
+        GdipCreateFont(latin ? latin : ui, 14.5f * s, FontStyleBold, UnitPixel, &c.name);
+        GdipCreateFont(focus && latin ? latin : ui, 16 * s, FontStyleBold, UnitPixel, &c.title);
+        GdipCreateFont(ui, 12.5f * s, FontStyleRegular, UnitPixel, &c.label);
+        GdipCreateFont(latin ? latin : ui, (focus ? 20 : 14) * s, FontStyleBold, UnitPixel, &c.value);
+        GdipCreateFont(ui, 11.5f * s, FontStyleRegular, UnitPixel, &c.small);
+    }
+    REAL x = pad + CARD_MARGIN * s, width = cw - 2 * CARD_MARGIN * s;
+    REAL head = (focus ? DETAIL_HEADER : CARD_HEADER) * s;
+    REAL center = pad + head / 2 - 2 * s;
+    if (focus) {
+        wchar_t plan[64];
+        svg_draw_provider_logo(g, focus->id, x + 12 * s, center, 23 * s, pal.logo_color);
+        draw_text_aligned(g, provider_card_title(focus->id), c.title, x + 33 * s, center - 20 * s,
+                          width - 177 * s, 22 * s, pal.text_primary, StringAlignmentNear);
+        draw_text_aligned(g, provider_info(focus, plan), c.small, x + 33 * s, center + s,
+                          width - 177 * s, 18 * s, pal.text_muted, StringAlignmentNear);
+    } else {
+        svg_draw_gauge_icon(g, x, center - 10 * s, 20 * s, pal.tone_neutral);
+        draw_text_aligned(g, ui_text(L"剩余额度", L"Quota overview"), c.title, x + 26 * s, center - 13 * s,
+                          width - 170 * s, 26 * s, pal.text_primary, StringAlignmentNear);
     }
 
-    REAL ix = cx + 14.0f * s;
-    REAL iw = cw - 28.0f * s;
-    REAL y  = cy + 12.0f * s;
-
-    /* ---- Card Header ---- */
-    svg_draw_gauge_icon(g, ix, y + 3.0f * s, 16.0f * s, pal.text_primary);
-    draw_text_aligned(g, ui_text(L"订阅配额", L"Quotas"), font_title, ix + 22.0f * s, y, 100.0f * s, 22.0f * s,
-                      pal.text_primary, StringAlignmentNear);
-
-    /* Last update time */
-    wchar_t upd_buf[40] = {0};
-    if (snap->is_refreshing) {
-        wcsncpy(upd_buf, ui_text(L"刷新中...", L"Refreshing..."), 39);
-    } else if (snap->last_refresh_all > 0) {
-        wchar_t hm[16] = {0};
-        format_clock_hm(snap->last_refresh_all, hm, 16);
-        if (hm[0]) {
-            _snwprintf(upd_buf, 40, ui_text(L"%ls 更新", L"Updated %ls"), hm);
-            upd_buf[39] = L'\0';
-        }
+    time_t latest = 0;
+    unsigned manual = 0;
+    int stale = 0;
+    for (int i = 0; i < count; ++i) {
+        const ProviderQuota *q = &snap->providers[ids[i]];
+        manual |= snap->manual_refresh_mask & (1U << ids[i]);
+        if (q->stale) ++stale;
+        else if (q->state == STATE_OK && q->last_updated > latest) latest = q->last_updated;
     }
-    draw_text_aligned(g, upd_buf, font_xs, ix + iw - 110.0f * s, y, 82.0f * s, 22.0f * s,
+    wchar_t status[64] = {0};
+    if (manual || (!count && snap->manual_refresh_mask))
+        wcscpy(status, ui_text(L"正在刷新", L"Refreshing"));
+    else if (focus && focus->http_status == 429) wcscpy(status, ui_text(L"稍后重试", L"Retrying later"));
+    else if (focus && focus->stale) update_label(status, focus->last_updated, true, c.now);
+    else if (stale) _snwprintf(status, ARRAYSIZE(status), ui_text(L"%d 项缓存", L"%d cached"), stale);
+    else update_label(status, latest, false, c.now);
+
+    RECT button = layout->refresh_btn_rect;
+    REAL bx = (REAL)button.left, by = (REAL)button.top;
+    REAL bw = (REAL)(button.right - button.left), bh = (REAL)(button.bottom - button.top);
+    draw_text_aligned(g, status, c.small, bx - 117 * s, center - 12 * s, 109 * s, 24 * s,
                       pal.text_muted, StringAlignmentFar);
+    if (hover_refresh || manual) fill_round_rect(g, bx, by, bw, bh, 9 * s, pal.hover_circle);
+    svg_draw_refresh_icon(g, bx + (bw - 16 * s) / 2, by + (bh - 16 * s) / 2, 16 * s,
+                          hover_refresh || manual ? pal.tone_neutral : pal.text_secondary);
 
-    /* Refresh icon button */
-    REAL rbx = (REAL)layout->refresh_btn_rect.left;
-    REAL rby = (REAL)layout->refresh_btn_rect.top;
-    REAL rbw = (REAL)(layout->refresh_btn_rect.right - layout->refresh_btn_rect.left);
-    REAL rbh = (REAL)(layout->refresh_btn_rect.bottom - layout->refresh_btn_rect.top);
-    if (hover_refresh) {
-        fill_round_rect(g, rbx, rby, rbw, rbh, 6.0f * s, pal.hover_circle);
-    }
-    svg_draw_refresh_icon(g, rbx + 4.0f * s, rby + 4.0f * s, 14.0f * s,
-                          hover_refresh ? pal.text_primary : pal.text_muted);
-
-    y += 28.0f * s;
-
-    /* Top divider */
-    {
-        GpPen *dp = NULL;
-        if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-            GdipDrawLine(g, dp, ix, y, ix + iw, y);
-            GdipDeletePen(dp);
-        }
-    }
-    y += 8.0f * s;
-
-    /* ---- Provider Sections ---- */
-    ProviderId list[PROV_COUNT];
-    int count = collect_card_providers(cfg, snap, focus_provider, list);
-    if (count == 0) {
-        draw_text_aligned(g, ui_text(L"暂无可用订阅", L"No subscriptions available"), font_sm,
-                          ix, y, iw, 22.0f * s, pal.text_muted, StringAlignmentNear);
-        goto free_fonts;
-    }
-    bool two_col = (focus_provider < 0 && count >= 5);
-
-    if (two_col) {
-        ProviderId col_l[PROV_COUNT], col_r[PROV_COUNT];
-        int nl = 0, nr = 0;
-        split_card_columns(snap, list, count, col_l, &nl, col_r, &nr, NULL, NULL);
-
-        REAL col_gap = 20.0f * s;
-        REAL col_w = (iw - col_gap) * 0.5f;
-        REAL lx = ix;
-        REAL rx = ix + col_w + col_gap;
-        REAL yl = y;
-        REAL yr = y;
-
-        for (int i = 0; i < nl; i++) {
-            yl = draw_provider_section(g, &pal, cfg, font_prov, font_sm, font_sm_bold, font_xs,
-                                       &snap->providers[col_l[i]], now_secs, lx, col_w, yl, s);
-            if (i + 1 < nl) {
-                yl += 5.0f * s;
-                GpPen *dp = NULL;
-                if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-                    GdipDrawLine(g, dp, lx, yl, lx + col_w, yl);
-                    GdipDeletePen(dp);
-                }
-                yl += 7.0f * s;
-            }
-        }
-        for (int i = 0; i < nr; i++) {
-            yr = draw_provider_section(g, &pal, cfg, font_prov, font_sm, font_sm_bold, font_xs,
-                                       &snap->providers[col_r[i]], now_secs, rx, col_w, yr, s);
-            if (i + 1 < nr) {
-                yr += 5.0f * s;
-                GpPen *dp = NULL;
-                if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-                    GdipDrawLine(g, dp, rx, yr, rx + col_w, yr);
-                    GdipDeletePen(dp);
-                }
-                yr += 7.0f * s;
-            }
-        }
-        REAL end_y = (yl > yr) ? yl : yr;
-        /* Subtle vertical column divider */
-        {
-            REAL vx = ix + col_w + col_gap * 0.5f;
-            GpPen *dp = NULL;
-            if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-                GdipDrawLine(g, dp, vx, y, vx, end_y - 2.0f * s);
-                GdipDeletePen(dp);
-            }
-        }
-        y = end_y;
+    CardColumn columns[2] = {0};
+    int height = arrange_columns(snap, ids, count, c.detail, layout->two_columns, columns);
+    REAL y = pad + head;
+    if (!count) {
+        draw_text_aligned(g, ui_text(L"登录所选平台后，额度会自动显示", L"Sign in to a selected service to see its quota"),
+                          c.label, x, y, width, 28 * s, pal.text_secondary, StringAlignmentNear);
     } else {
-        for (int i = 0; i < count; i++) {
-            y = draw_provider_section(g, &pal, cfg, font_prov, font_sm, font_sm_bold, font_xs,
-                                      &snap->providers[list[i]], now_secs, ix, iw, y, s);
-            if (i + 1 < count) {
-                y += 5.0f * s;
-                GpPen *dp = NULL;
-                if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-                    GdipDrawLine(g, dp, ix, y, ix + iw, y);
-                    GdipDeletePen(dp);
-                }
-                y += 7.0f * s;
+        REAL gap = 36 * s;
+        REAL col_width = layout->two_columns ? (width - gap) / 2 : width;
+        for (int k = 0; k < 2; ++k) {
+            REAL top = y;
+            for (int i = 0; i < columns[k].count; ++i) {
+                const ProviderQuota *q = &snap->providers[columns[k].ids[i]];
+                draw_provider_section(&c, q, x + k * (col_width + gap), top, col_width);
+                top += (section_height(q, c.detail) + SECTION_GAP) * s;
             }
         }
-    }
-
-    /* ---- Bottom Legend ---- */
-    y += 4.0f * s;
-    {
-        GpPen *dp = NULL;
-        if (GdipCreatePen1(pal.divider, 1.0f, UnitPixel, &dp) == GDIP_OK) {
-            GdipDrawLine(g, dp, ix, y, ix + iw, y);
-            GdipDeletePen(dp);
+        y += height * s;
+        fill_round_rect(g, x, y + 8 * s, width, s, 0, pal.divider);
+        REAL fy = y + 14 * s;
+        const wchar_t *hint = L"";
+        if (focus && focus->stale) {
+            hint = focus->http_status == 401 || focus->http_status == 403 ||
+                   (focus->id == PROV_ANTIGRAVITY && wcsstr(focus->status_msg, L"登录")) ?
+                   ui_text(L"登录已过期，打开客户端后会自动更新", L"Open the app to renew your sign-in") :
+                   ui_text(L"显示上次读数，连接恢复后自动更新", L"Last known quota. Updates when connected.");
+        } else if (focus && focus->state != STATE_OK) {
+            hint = ui_text(L"将自动重试", L"Retrying automatically");
+        } else if (c.has_marker) {
+            REAL r = 3 * s, cy = fy + 9 * s;
+            fill_round_rect(g, x, cy - r - s, 2 * (r + s), 2 * (r + s), r + s, pal.pace_outline);
+            fill_round_rect(g, x + s, cy - r, 2 * r, 2 * r, r, pal.pace_fill);
+            x += 13 * s;
+            width -= 13 * s;
+            hint = ui_text(L"白点表示匀速使用时的建议余量", L"Dot shows suggested quota left");
+        } else if (focus && focus->is_balance_mode) {
+            hint = ui_text(L"余额条以历史最高余额为满格", L"Full bar shows the highest recorded balance");
+        } else if (stale) {
+            hint = ui_text(L"灰色进度条为上次读数", L"Gray bars show cached quotas");
+        } else if (focus) {
+            hint = ui_text(L"进度条表示当前剩余额度", L"Bars show your remaining quota");
+        } else {
+            hint = ui_text(L"上弧为短周期，下弧为长周期", L"Short window above, long window below");
         }
+        bool show_time = !c.detail && c.has_countdown;
+        draw_text_aligned(g, hint, c.small, x, fy, width - (show_time ? 108 * s : 0),
+                          19 * s, pal.text_muted, StringAlignmentNear);
+        if (show_time)
+            draw_text_aligned(g, ui_text(L"右侧为重置倒计时", L"Time until reset"), c.small,
+                              x + width - 108 * s, fy, 108 * s, 19 * s, pal.text_muted, StringAlignmentFar);
     }
-    y += 6.0f * s;
-
-    /* White dot legend */
-    bool wallet_only = count == 1 && list[0] == PROV_DEEPSEEK;
-    bool wallet_marker = false;
-    if (cfg->show_pace_dots && snap->providers[PROV_DEEPSEEK].deepseek_budget.has_budget) {
-        for (int i = 0; i < count; i++) {
-            if (list[i] == PROV_DEEPSEEK) wallet_marker = true;
-        }
-    }
-    if (wallet_only && !wallet_marker) {
-        draw_text_aligned(g, ui_text(L"余额条以历史最高余额为满格", L"Full bar = highest recorded balance"), font_xs, ix, y, iw, 19.0f * s,
-                          pal.text_muted, StringAlignmentNear);
-    } else {
-        REAL dcx = ix + 4.5f * s;
-        REAL dcy = y + 9.5f * s;
-        REAL dr  = 2.6f * s;
-        GpSolidFill *halo = NULL, *dot = NULL;
-        if (GdipCreateSolidFill(pal.pace_outline, &halo) == GDIP_OK) {
-            GdipFillEllipse(g, (GpBrush *)halo, dcx - dr - 1.0f * s, dcy - dr - 1.0f * s,
-                            (dr + 1.0f * s) * 2.0f, (dr + 1.0f * s) * 2.0f);
-            GdipDeleteBrush((GpBrush *)halo);
-        }
-        if (GdipCreateSolidFill(pal.pace_fill, &dot) == GDIP_OK) {
-            GdipFillEllipse(g, (GpBrush *)dot, dcx - dr, dcy - dr, dr * 2.0f, dr * 2.0f);
-            GdipDeleteBrush((GpBrush *)dot);
-        }
-        const wchar_t *legend = ui_text(L"白点 = 匀速建议剩余线（上弧短周期 / 下弧长周期）", L"Dot = suggested remaining (top short / bottom long)");
-        if (wallet_only) legend = ui_text(L"白点 = 建议剩余余额", L"Dot = suggested remaining balance");
-        else if (wallet_marker) legend = ui_text(L"白点 = 匀速建议剩余（DeepSeek 按日／周预算）", L"Dot = suggested remaining (DeepSeek uses budget)");
-        draw_text_aligned(g, legend,
-                          font_xs, ix + 13.0f * s, y, iw - 13.0f * s, 19.0f * s,
-                          pal.text_muted, StringAlignmentNear);
-    }
-
-free_fonts:
-    if (font_title)   GdipDeleteFont(font_title);
-    if (font_prov)    GdipDeleteFont(font_prov);
-    if (font_sm)      GdipDeleteFont(font_sm);
-    if (font_sm_bold) GdipDeleteFont(font_sm_bold);
-    if (font_xs)      GdipDeleteFont(font_xs);
-    if (fam)          GdipDeleteFontFamily(fam);
+    if (c.title) GdipDeleteFont(c.title);
+    if (c.name) GdipDeleteFont(c.name);
+    if (c.label) GdipDeleteFont(c.label);
+    if (c.value) GdipDeleteFont(c.value);
+    if (c.small) GdipDeleteFont(c.small);
+    if (fam) GdipDeleteFontFamily(fam);
+    if (latin) GdipDeleteFontFamily(latin);
 }
 
 void render_card_to_window(HWND hwnd, const AppConfig *cfg, const QuotaSnapshot *snap,
@@ -1286,6 +1171,19 @@ static bool save_preview_bitmap(GpBitmap *bitmap, GpGraphics *graphics, const CL
     return saved;
 }
 
+bool render_save_card_preview(const AppConfig *cfg, const QuotaSnapshot *snap, int focus,
+                              UINT dpi, const wchar_t *dir, const wchar_t *name) {
+    CLSID encoder;
+    if (!find_png_encoder_clsid(&encoder)) return false;
+    CardLayout card;
+    render_calc_card_layout(cfg, snap, focus, dpi, (SIZE){0, 0}, &card);
+    GpGraphics *graphics = NULL;
+    GpBitmap *bitmap = create_preview_bitmap(card.width, card.height, &graphics);
+    if (!bitmap) return false;
+    draw_card_contents(graphics, cfg, snap, focus, &card, false);
+    return save_preview_bitmap(bitmap, graphics, &encoder, dir, name);
+}
+
 bool render_save_preview_pngs(const AppConfig *cfg, const QuotaSnapshot *snap, const wchar_t *out_dir) {
     const UINT dpi = 192;
     const SIZE unconstrained = {0, 0};
@@ -1304,18 +1202,13 @@ bool render_save_preview_pngs(const AppConfig *cfg, const QuotaSnapshot *snap, c
     if (!save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_dock_dark.png")) return false;
 
     int tab_w, tab_h;
-    render_calc_collapsed_size(EDGE_LEFT, dock.visible_count, dpi, &tab_w, &tab_h);
+    render_calc_collapsed_size(&preview, EDGE_LEFT, dock.visible_count, dpi, &tab_w, &tab_h);
     bitmap = create_preview_bitmap(tab_w, tab_h, &graphics);
     if (!bitmap) return false;
     draw_collapsed_tab_contents(graphics, &preview, snap, &dock, EDGE_LEFT, dpi, tab_w, tab_h);
     if (!save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_collapsed_edge.png")) return false;
 
-    CardLayout card;
-    render_calc_card_layout(&preview, snap, -1, dpi, unconstrained, &card);
-    bitmap = create_preview_bitmap(card.width, card.height, &graphics);
-    if (!bitmap) return false;
-    draw_card_contents(graphics, &preview, snap, -1, &card, false);
-    if (!save_preview_bitmap(bitmap, graphics, &encoder, out_dir, L"preview_card_dark.png")) return false;
+    if (!render_save_card_preview(&preview, snap, -1, dpi, out_dir, L"preview_card_dark.png")) return false;
 
     preview.dark_theme = false;
     preview.horizontal = true;

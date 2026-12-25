@@ -39,6 +39,7 @@ static const wchar_t *const provider_text[][2] = {
     {L"总用量", L"Total usage"},
     {L"月度", L"Monthly"},
     {L"正在读取额度...", L"Reading quotas..."},
+    {L"额度已重置，等待更新", L"Quota reset. Waiting for an update."},
     {L"无法定位用户主目录", L"User home directory unavailable"},
     {L"未找到 ~/.codex/auth.json（请先登录 Codex）", L"Sign in to Codex to read your quota"},
     {L"auth.json 解析失败", L"Could not read auth.json"},

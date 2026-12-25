@@ -6,6 +6,8 @@ dist/
 *.ini
 *.log
 *.tmp
+*.cache
+.taste-skill/
 .quotadock_write_test.tmp
 
 # Compiled artifacts

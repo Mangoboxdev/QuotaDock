@@ -16,6 +16,7 @@ char    *read_file_all_w(const wchar_t *path, size_t max_bytes);
 
 /* Home & executable directory helpers */
 bool     get_user_home_w(wchar_t *out, size_t cap);
+bool     get_codex_home_w(wchar_t *out, size_t cap);
 bool     get_exe_dir_w(wchar_t *out, size_t cap);
 bool     get_exe_path_w(wchar_t *out, size_t cap);
 

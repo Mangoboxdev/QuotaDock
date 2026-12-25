@@ -426,6 +426,9 @@ int main(void) {
         saved.edge_hide_ms = 3500;
         saved.card_hide_ms = 1200;
         saved.language = UI_LANGUAGE_ENGLISH;
+        CHECK(saved.smart_refresh);
+        CHECK(saved.dock_scale_pct == 100 && saved.card_scale_pct == 75);
+        saved.smart_refresh = false;
         config_save(&saved);
 
         config_load(NULL);
@@ -434,6 +437,8 @@ int main(void) {
         CHECK(loaded.pos_y == -240);
         CHECK(loaded.horizontal == true);
         CHECK(loaded.language == UI_LANGUAGE_ENGLISH);
+        CHECK(!loaded.smart_refresh);
+        CHECK(loaded.dock_scale_pct == 100 && loaded.card_scale_pct == 75);
         CHECK(loaded.visible[PROV_CLAUDE] == false);
         CHECK(loaded.visible[PROV_COPILOT] == true);
         CHECK(loaded.visible[PROV_DEEPSEEK] == true);
@@ -442,9 +447,41 @@ int main(void) {
         CHECK(loaded.edge_hide_ms == 3500);
         CHECK(loaded.card_hide_ms == 1200);
 
-        /* Clean up test INI written beside test_core.exe */
+        /* Migrate both ring-only and shared-scale settings. */
         wchar_t ini[MAX_PATH * 2] = {0};
         config_get_ini_path(ini, MAX_PATH * 2);
+        WritePrivateProfileStringW(L"Window", L"CardScalePct", NULL, ini);
+        WritePrivateProfileStringW(L"Window", L"RingScalePct", L"100", ini);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 100 && loaded.card_scale_pct == 75);
+        WritePrivateProfileStringW(L"Window", L"RingScalePct", L"85", ini);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 85 && loaded.card_scale_pct == 75);
+        WritePrivateProfileStringW(L"Window", L"UiScalePct", L"100", ini);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 100 && loaded.card_scale_pct == 75);
+        WritePrivateProfileStringW(L"Window", L"RingScalePct", NULL, ini);
+        WritePrivateProfileStringW(L"Window", L"UiScalePct", L"75", ini);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 100 && loaded.card_scale_pct == 75);
+        WritePrivateProfileStringW(L"Window", L"UiScalePct", L"120", ini);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 120 && loaded.card_scale_pct == 75);
+        loaded.dock_scale_pct = 75;
+        loaded.card_scale_pct = 100;
+        config_save(&loaded);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 75 && loaded.card_scale_pct == 100);
+        CHECK(GetPrivateProfileIntW(L"Window", L"UiScalePct", 0, ini) == 0);
+        WritePrivateProfileStringW(L"Window", L"CardScalePct", L"200", ini);
+        config_load(&loaded);
+        CHECK(loaded.dock_scale_pct == 75 && loaded.card_scale_pct == 75);
+        WritePrivateProfileStringW(L"General", L"SmartRefresh", NULL, ini);
+        config_load(&loaded);
+        CHECK(loaded.smart_refresh);
+        WritePrivateProfileStringW(L"General", L"RefreshSecs", L"300", ini);
+        config_load(&loaded);
+        CHECK(!loaded.smart_refresh && loaded.refresh_secs == 300);
         DeleteFileW(ini);
     }
 
@@ -572,6 +609,27 @@ int main(void) {
         const SIZE small = {1024, 728};
         const SIZE large = {1920, 1440};
         DockLayout dock;
+        CardLayout card;
+        /* At 150% Windows DPI, the four-ring dock stays full size above a 75% popup. */
+        AppConfig four = cfg;
+        four.horizontal = true;
+        for (int i = 0; i < PROV_COUNT; i++) four.visible[i] = i < 4;
+        render_calc_dock_layout(&four, &snap, 144, large, &dock);
+        CHECK(dock.width == 353 && dock.height == 108 && dock.visible_count == 4);
+        CHECK(dock.ring_rects[1].right - dock.ring_rects[1].left == 63);
+        four.card_scale_pct = 120;
+        render_calc_dock_layout(&four, &snap, 144, large, &dock);
+        CHECK(dock.width == 353 && dock.height == 108);
+        render_calc_dock_layout(&cfg, &snap, 144, large, &dock);
+        render_calc_card_layout(&cfg, &snap, PROV_ANTIGRAVITY, 144, large, &card);
+        CHECK(dock.scale == 1.5f && card.scale == 1.125f);
+        CHECK(card.width == 448 && card.height == 426);
+        CHECK(card.refresh_btn_rect.right < card.width && card.refresh_btn_rect.left > 0);
+        render_calc_card_layout(&cfg, &snap, -1, 144, large, &card);
+        CHECK(card.scale == 1.125f && card.two_columns);
+        int tw, th;
+        render_calc_collapsed_size(&cfg, EDGE_TOP, 4, 144, &tw, &th);
+        CHECK(tw == 93 && th == 21);
         render_calc_dock_layout(&cfg, &snap, 192, large, &dock);
         CHECK(dock.scale == 2.0f && dock.height > small.cy);
         render_calc_dock_layout(&cfg, &snap, 192, small, &dock);
@@ -579,12 +637,17 @@ int main(void) {
         CHECK(dock.ring_rects[PROV_COUNT - 1].bottom < dock.height - dock.pad);
 
         cfg.horizontal = true;
-        cfg.ring_scale_pct = 120;
+        cfg.dock_scale_pct = 120;
         render_calc_dock_layout(&cfg, &snap, 192, small, &dock);
         CHECK(dock.width <= small.cx);
         CHECK(dock.ring_rects[PROV_COUNT - 1].right < dock.width - dock.pad);
 
-        CardLayout card;
+        render_calc_card_layout(&cfg, &snap, PROV_CODEX, 192, large, &card);
+        CHECK(card.scale == 1.5f);
+        cfg.card_scale_pct = 120;
+        render_calc_card_layout(&cfg, &snap, PROV_CODEX, 192, large, &card);
+        CHECK(fabsf(card.scale - 2.4f) < 0.0001f);
+        cfg.card_scale_pct = 100;
         render_calc_card_layout(&cfg, &snap, -1, 192, large, &card);
         CHECK(card.scale == 2.0f && card.width > small.cx && card.height > small.cy);
         render_calc_card_layout(&cfg, &snap, -1, 192, small, &card);

@@ -1,4 +1,5 @@
 #include "providers.h"
+#include "agy_cli.h"
 #include "http_win.h"
 #include "json_min.h"
 #include "util.h"
@@ -233,45 +234,33 @@ static void parse_codex_window(const JsonVal *wobj, QuotaWindow *out) {
     set_window(out, used, dur_mins, reset_at, NULL);
 }
 
-void providers_fetch_codex(ProviderQuota *out, bool force) {
-    (void)force;
-    if (!out) return;
-
-    wchar_t path[MAX_PATH * 2] = {0};
-    wchar_t codex_home[MAX_PATH] = {0};
-    if (GetEnvironmentVariableW(L"CODEX_HOME", codex_home, MAX_PATH) > 0) {
-        _snwprintf(path, MAX_PATH * 2, L"%ls\\auth.json", codex_home);
-        path[MAX_PATH * 2 - 1] = L'\0';
-    } else {
-        wchar_t home[MAX_PATH] = {0};
-        if (!get_user_home_w(home, MAX_PATH)) {
-            out->state = STATE_NO_AUTH;
-            wcsncpy(out->status_msg, L"无法定位用户主目录", MAX_STATUS_LEN - 1);
-            out->status_msg[MAX_STATUS_LEN - 1] = L'\0';
-            return;
-        }
-        _snwprintf(path, MAX_PATH * 2, L"%ls\\.codex\\auth.json", home);
-        path[MAX_PATH * 2 - 1] = L'\0';
-    }
-
+static JsonVal *codex_login(void) {
+    wchar_t directory[MAX_PATH], path[MAX_PATH * 2];
+    if (!get_codex_home_w(directory, ARRAYSIZE(directory))) return NULL;
+    _snwprintf(path, ARRAYSIZE(path), L"%ls\\auth.json", directory);
     char *raw = read_file_all_w(path, 256 * 1024);
-    if (!raw) {
-        out->state = STATE_NO_AUTH;
-        out->primary.valid = false;
-        out->secondary.valid = false;
-        out->group_count = 0;
-        wcsncpy(out->status_msg, L"未找到 ~/.codex/auth.json（请先登录 Codex）", MAX_STATUS_LEN - 1);
-        return;
-    }
-
+    if (!raw) return NULL;
     JsonVal *root = json_parse(raw);
+    SecureZeroMemory(raw, strlen(raw));
     free(raw);
+    return root;
+}
+
+static uint64_t codex_login_id(const JsonVal *root) {
+    const JsonVal *tokens = json_get(root, "tokens");
+    const char *account = json_as_str(json_get(tokens, "account_id"));
+    const char *access = json_as_str(json_get(tokens, "access_token"));
+    return account && *account && access && *access ? credential_fingerprint(account) : 0;
+}
+
+static void fetch_codex_live(ProviderQuota *out) {
+    JsonVal *root = codex_login();
     if (!root) {
-        out->state = STATE_ERROR;
-        wcsncpy(out->status_msg, L"auth.json 解析失败", MAX_STATUS_LEN - 1);
+        out->state = STATE_NO_AUTH;
+        wcscpy(out->status_msg, L"未找到 ~/.codex/auth.json（请先登录 Codex）");
         return;
     }
-
+    out->account_id = codex_login_id(root);
     const JsonVal *tokens = json_get(root, "tokens");
     const char *access_token = json_as_str(json_get(tokens, "access_token"));
     const char *account_id   = json_as_str(json_get(tokens, "account_id"));
@@ -415,6 +404,27 @@ void providers_fetch_codex(ProviderQuota *out, bool force) {
     }
 }
 
+void providers_fetch_codex(ProviderQuota *out, bool force) {
+    (void)force;
+    if (!out) return;
+    ProviderQuota live = {.id = PROV_CODEX};
+    fetch_codex_live(&live);
+    if (live.state != STATE_OK && live.account_id && live.account_id == out->account_id &&
+        out->state == STATE_OK) {
+        out->stale = true;
+        providers_prune_expired(out, now_unix_secs());
+        if (out->primary.valid || out->secondary.valid) {
+            out->primary.cached = out->primary.valid;
+            out->secondary.cached = out->secondary.valid;
+            out->http_status = live.http_status;
+            wcscpy(out->source_hint, L"缓存");
+            wcscpy(out->status_msg, live.status_msg);
+            return;
+        }
+    }
+    *out = live;
+}
+
 /* ============================================================================
  * 2. ANTIGRAVITY PROVIDER
  *    Primary:  Windows CredMan "gemini:antigravity" (or oauth files)
@@ -445,6 +455,7 @@ typedef struct {
     char *access_token;
     uint64_t account_id;
     bool has_credentials;
+    bool cli_login;
 } AntigravityLogin;
 
 static uint64_t antigravity_account_id(const char *email) {
@@ -495,6 +506,7 @@ static AntigravityLogin load_antigravity_login(void) {
     /* 1. Windows Credential Manager "gemini:antigravity" (Antigravity 2.x default) */
     char *raw = credman_read_utf8(L"gemini:antigravity");
     read_antigravity_login(raw, &login);
+    login.cli_login = login.account_id != 0;
     free(raw);
 
     /* 2. Legacy Antigravity and Gemini OAuth files */
@@ -511,6 +523,21 @@ static AntigravityLogin load_antigravity_login(void) {
         }
     }
     return login;
+}
+
+uint64_t providers_saved_account(ProviderId id) {
+    if (id == PROV_CODEX) {
+        JsonVal *root = codex_login();
+        uint64_t account = codex_login_id(root);
+        json_free(root);
+        return account;
+    }
+    if (id == PROV_ANTIGRAVITY) {
+        AntigravityLogin login = load_antigravity_login();
+        free(login.access_token);
+        return login.account_id;
+    }
+    return 0;
 }
 
 static void set_antigravity_result(ProviderQuota *out, const char *plan, const wchar_t *source) {
@@ -663,7 +690,7 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force, const Antigr
         }
 
         /* If the cached project failed (e.g. switched account), clear cache and retry via loadCodeAssist */
-        if (use_cache) {
+        if (use_cache && out->http_status != 429) {
             s_agy_cached_project[0] = '\0';
             s_agy_cached_at = 0;
             continue;
@@ -676,7 +703,7 @@ static bool fetch_antigravity_cloud(ProviderQuota *out, bool force, const Antigr
     bool found = apply_antigravity_summary(out, j2, requested_at);
     json_free(j2);
     if (found) {
-        out->antigravity_account_id = login->account_id;
+        out->account_id = login->account_id;
         set_antigravity_result(out, tier_buf, L"Cloud Code Assist");
     }
     return found;
@@ -710,6 +737,7 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
     for (size_t i = 0; i < n_groups && gcount < MAX_GROUPS; i++) {
         const JsonVal *g = json_at(groups, i);
         const char *gname = json_as_str(json_get(g, "displayName"));
+        if (!gname) gname = json_as_str(json_get(g, "name"));
         if (!gname || !*gname) continue;
 
         QuotaGroup qg;
@@ -732,14 +760,17 @@ static bool apply_antigravity_summary(ProviderQuota *out, const JsonVal *summary
             int dur_mins = antigravity_bucket_duration(bk);
             if (disabled || !dur_mins) continue;
             double rem_frac = 0.0;
-            bool has_frac = json_as_num(json_get(bk, "remainingFraction"), &rem_frac);
+            const JsonVal *fraction = json_get(bk, "remainingFraction");
+            if (!fraction) fraction = json_get(bk, "remaining_fraction");
+            bool has_frac = json_as_num(fraction, &rem_frac);
             const char *reset_str = json_as_str(json_get(bk, "resetTime"));
+            if (!reset_str) reset_str = json_as_str(json_get(bk, "reset_time"));
             double reset_ts = reset_str ? parse_iso8601_utc(reset_str) : 0.0;
             double cache_expires_at = reset_ts;
             const char *desc_str = json_as_str(json_get(bk, "description"));
             /* Proto3 may omit a zero remaining fraction when it provides a reset. */
-            if (!has_frac && (json_get(bk, "remainingFraction") || reset_ts <= 0.0 ||
-                              json_get(bk, "remainingAmount"))) continue;
+            if (!has_frac && (fraction || reset_ts <= 0.0 || json_get(bk, "remainingAmount") ||
+                              json_get(bk, "remaining_amount"))) continue;
             if (!isfinite(rem_frac) || rem_frac < 0.0 || rem_frac > 1.0) continue;
 
             /* OpenBot untouchedRollingReset() filter */
@@ -1029,10 +1060,10 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out, const ProviderQuo
 
         const JsonVal *user = json_get(status, "userStatus");
         set_antigravity_result(out, antigravity_plan_name(user), L"本地客户端");
-        out->antigravity_account_id = antigravity_account_id(json_as_str(json_get(user, "email")));
+        out->account_id = antigravity_account_id(json_as_str(json_get(user, "email")));
         out->antigravity_hub_pid = (DWORD)pid_d;
-        const ProviderQuota *history = out->antigravity_account_id &&
-            out->antigravity_account_id == previous->antigravity_account_id &&
+        const ProviderQuota *history = out->account_id &&
+            out->account_id == previous->account_id &&
             antigravity_plans_match(out, previous) ? previous : NULL;
 
         found = apply_antigravity_summary(out, json_get(summary, "response"), now);
@@ -1049,7 +1080,7 @@ static bool fetch_antigravity_local_daemon(ProviderQuota *out, const ProviderQuo
         }
         json_free(summary);
         json_free(status);
-        if (found || out->antigravity_account_id) break;
+        if (found || out->account_id) break;
         out->antigravity_hub_pid = 0;
     }
     free(entries);
@@ -1066,29 +1097,63 @@ static int antigravity_fresh_windows(const ProviderQuota *quota) {
     return count;
 }
 
-static void retain_antigravity_window(QuotaWindow *window, double now) {
-    window->valid = quota_window_is_unexpired(window, now);
-    window->cached = window->valid;
+static bool prune_window(QuotaWindow *window, double now) {
+    if (!window->valid) return false;
+    if (quota_window_is_unexpired(window, now)) return false;
+    *window = (QuotaWindow){0};
+    return true;
+}
+
+/* Cached values have a hard cutoff. A live window with no reset may be displayed
+   until a failed read, but it can never be restored from an earlier observation. */
+bool providers_prune_expired(ProviderQuota *q, double now) {
+    if (q->state != STATE_OK || (q->id != PROV_CODEX && q->id != PROV_ANTIGRAVITY)) return false;
+    bool changed = false;
+    int count = 0;
+    for (int i = 0; i < (q->id == PROV_CODEX ? 1 : q->group_count); i++) {
+        QuotaWindow *windows[] = {
+            q->id == PROV_CODEX ? &q->primary : &q->groups[i].primary,
+            q->id == PROV_CODEX ? &q->secondary : &q->groups[i].secondary
+        };
+        for (size_t j = 0; j < ARRAYSIZE(windows); j++) {
+            QuotaWindow *w = windows[j];
+            if (q->stale || w->cached || quota_window_raw_reset(w) > 0.0) {
+                changed |= prune_window(w, now);
+            }
+        }
+        if (q->id == PROV_ANTIGRAVITY && (windows[0]->valid || windows[1]->valid)) {
+            q->groups[count++] = q->groups[i];
+        }
+    }
+    if (q->id == PROV_ANTIGRAVITY) {
+        q->group_count = count;
+        update_antigravity_dial(q);
+    }
+    if (!q->primary.valid && !q->secondary.valid) {
+        q->state = STATE_ERROR;
+        q->stale = false;
+        wcscpy(q->status_msg, L"额度已重置，等待更新");
+        changed = true;
+    }
+    return changed;
 }
 
 static bool retain_antigravity_cache(ProviderQuota *out) {
     if (out->state != STATE_OK) return false;
-    double now = now_unix_secs();
-    int count = 0;
+    out->stale = true;
+    providers_prune_expired(out, now_unix_secs());
+    if (out->state != STATE_OK) return false;
     for (int i = 0; i < out->group_count; i++) {
         QuotaGroup *group = &out->groups[i];
-        retain_antigravity_window(&group->primary, now);
-        retain_antigravity_window(&group->secondary, now);
-        if (group->primary.valid || group->secondary.valid) out->groups[count++] = *group;
+        group->primary.cached = group->primary.valid;
+        group->secondary.cached = group->secondary.valid;
     }
-    out->group_count = count;
-    if (count == 0) return false;
     update_antigravity_dial(out);
     wcscpy(out->source_hint, L"缓存");
     return true;
 }
 
-void providers_fetch_antigravity(ProviderQuota *out, bool force) {
+static void fetch_antigravity(ProviderQuota *out, bool force, volatile LONG *cancel) {
     if (!out) return;
     ProviderQuota local = {.id = PROV_ANTIGRAVITY};
     bool previous_hub_unreachable = false;
@@ -1101,24 +1166,47 @@ void providers_fetch_antigravity(ProviderQuota *out, bool force) {
 
     AntigravityLogin login = load_antigravity_login();
     ProviderQuota cloud = {.id = PROV_ANTIGRAVITY};
-    bool same_account = local.antigravity_account_id && local.antigravity_account_id == login.account_id;
-    bool cloud_ok = (!local.antigravity_account_id || same_account) && fetch_antigravity_cloud(&cloud, force, &login);
+    bool same_account = local.account_id && local.account_id == login.account_id;
+    bool cloud_ok = (!local.account_id || same_account) && fetch_antigravity_cloud(&cloud, force, &login);
     bool expired = login.has_credentials && !login.access_token;
     free(login.access_token);
+
+    /* An expired desktop login commonly precedes a cold start. Run only the
+       noninteractive usage command, and require the same login after it exits. */
+    if (!local_ok && !local.account_id && !cloud_ok && login.cli_login &&
+        (expired || cloud.http_status == 401 || cloud.http_status == 403)) {
+        JsonVal *reply = agy_cli_usage(cancel);
+        const JsonVal *command = json_get(reply, "command");
+        const char *name = json_as_str(json_get(command, "name"));
+        uint64_t current = providers_saved_account(PROV_ANTIGRAVITY);
+        if (current != login.account_id) {
+            json_free(reply);
+            *out = (ProviderQuota){.id = PROV_ANTIGRAVITY, .account_id = current,
+                                   .state = current ? STATE_ERROR : STATE_NO_AUTH};
+            return;
+        }
+        if (name && !strcmp(name, "usage") &&
+            apply_antigravity_summary(&cloud, json_get(command, "data"), now_unix_secs())) {
+            cloud.account_id = login.account_id;
+            set_antigravity_result(&cloud, NULL, L"agy usage");
+            cloud_ok = true;
+        }
+        json_free(reply);
+    }
 
     ProviderQuota *latest = local_ok ? &local : cloud_ok ? &cloud : NULL;
     double now = now_unix_secs();
     if (local_ok && cloud_ok) {
         if (same_account && antigravity_plans_match(&local, &cloud)) {
             merge_antigravity_groups(&local, &cloud, false, now);
-        } else if (!local.antigravity_account_id &&
+        } else if (!local.account_id &&
                    antigravity_fresh_windows(&cloud) > antigravity_fresh_windows(&local)) {
             latest = &cloud;
         }
     }
     if (latest) {
-        if (!antigravity_has_complete_quota(latest) && latest->antigravity_account_id &&
-            latest->antigravity_account_id == out->antigravity_account_id &&
+        if (!antigravity_has_complete_quota(latest) && latest->account_id &&
+            latest->account_id == out->account_id &&
             antigravity_plans_match(latest, out)) {
             merge_antigravity_groups(latest, out, true, now);
         }
@@ -1127,14 +1215,23 @@ void providers_fetch_antigravity(ProviderQuota *out, bool force) {
         return;
     }
 
-    uint64_t current_account = local.antigravity_account_id ? local.antigravity_account_id : login.account_id;
-    bool same_cached_account = out->antigravity_account_id && current_account == out->antigravity_account_id;
-    bool local_continuity = !current_account && out->antigravity_account_id && previous_hub_unreachable;
-    bool compatible_plan = !local.antigravity_account_id || antigravity_plans_match(&local, out);
-    if (compatible_plan && (same_cached_account || local_continuity) && retain_antigravity_cache(out)) return;
+    uint64_t current_account = local.account_id ? local.account_id : login.account_id;
+    bool same_cached_account = out->account_id && current_account == out->account_id;
+    bool local_continuity = !current_account && out->account_id && previous_hub_unreachable;
+    bool compatible_plan = !local.account_id || antigravity_plans_match(&local, out);
+    if (compatible_plan && (same_cached_account || local_continuity) && retain_antigravity_cache(out)) {
+        out->http_status = cloud.http_status;
+        if (!previous_hub_unreachable) out->antigravity_hub_pid = 0;
+        out->status_msg[0] = L'\0';
+        if (expired || cloud.http_status == 401 || cloud.http_status == 403) {
+            wcscpy(out->status_msg, L"Antigravity 登录不可用，请打开客户端后刷新");
+        }
+        return;
+    }
 
-    bool known_login = login.has_credentials || local.antigravity_account_id || previous_hub_unreachable;
+    bool known_login = login.has_credentials || local.account_id || previous_hub_unreachable;
     *out = (ProviderQuota){.id = PROV_ANTIGRAVITY, .http_status = cloud.http_status,
+                          .account_id = current_account,
                           .state = known_login ? STATE_ERROR : STATE_NO_AUTH};
     const wchar_t *message = L"未检测到 Antigravity 登录或运行中的客户端";
     if (expired || cloud.http_status == 401 || cloud.http_status == 403) {
@@ -1144,6 +1241,10 @@ void providers_fetch_antigravity(ProviderQuota *out, bool force) {
     }
     wcsncpy(out->status_msg, message, MAX_STATUS_LEN - 1);
     out->status_msg[MAX_STATUS_LEN - 1] = L'\0';
+}
+
+void providers_fetch_antigravity(ProviderQuota *out, bool force) {
+    fetch_antigravity(out, force, NULL);
 }
 
 /* ============================================================================
@@ -3413,26 +3514,36 @@ typedef struct {
     ProviderReadyFn on_ready;
 } ProviderJob;
 
+void providers_fetch_one(ProviderQuota *q, bool force, volatile LONG *cancel_flag) {
+    if (!q || (cancel_flag && InterlockedCompareExchange(cancel_flag, 0, 0))) return;
+    time_t previous = q->last_updated;
+    provider_deadline = GetTickCount64() + PROVIDER_REFRESH_TIMEOUT_MS;
+    switch (q->id) {
+        case PROV_CODEX:       providers_fetch_codex(q, force); break;
+        case PROV_ANTIGRAVITY: fetch_antigravity(q, force, cancel_flag); break;
+        case PROV_CLAUDE:      providers_fetch_claude(q, force); break;
+        case PROV_COPILOT:     providers_fetch_copilot(q, force); break;
+        case PROV_DEEPSEEK:    providers_fetch_deepseek(q, force); break;
+        case PROV_GROK:        providers_fetch_grok(q, force, cancel_flag); break;
+        case PROV_CURSOR:      providers_fetch_cursor(q, force); break;
+        case PROV_OPENCODE:    providers_fetch_opencode(q, force); break;
+        case PROV_KIMI:        providers_fetch_kimi(q, force); break;
+        case PROV_MINIMAX:     providers_fetch_minimax(q, force); break;
+        default: break;
+    }
+    provider_deadline = 0;
+    if (q->id != PROV_CODEX && q->id != PROV_ANTIGRAVITY) {
+        q->stale = q->state == STATE_OK && q->last_updated == previous &&
+                   (q->status_msg[0] || q->http_status == 429);
+    }
+}
+
 static DWORD WINAPI provider_job_proc(LPVOID param) {
     ProviderJob *job = (ProviderJob *)param;
     if (!job || !job->pq) return 0;
     if (job->cancel_flag && InterlockedCompareExchange(job->cancel_flag, 0, 0) != 0) return 0;
 
-    provider_deadline = GetTickCount64() + PROVIDER_REFRESH_TIMEOUT_MS;
-    switch (job->id) {
-        case PROV_CODEX:       providers_fetch_codex(job->pq, job->force); break;
-        case PROV_ANTIGRAVITY: providers_fetch_antigravity(job->pq, job->force); break;
-        case PROV_CLAUDE:      providers_fetch_claude(job->pq, job->force); break;
-        case PROV_COPILOT:     providers_fetch_copilot(job->pq, job->force); break;
-        case PROV_DEEPSEEK:    providers_fetch_deepseek(job->pq, job->force); break;
-        case PROV_GROK:        providers_fetch_grok(job->pq, job->force, job->cancel_flag); break;
-        case PROV_CURSOR:      providers_fetch_cursor(job->pq, job->force); break;
-        case PROV_OPENCODE:    providers_fetch_opencode(job->pq, job->force); break;
-        case PROV_KIMI:        providers_fetch_kimi(job->pq, job->force); break;
-        case PROV_MINIMAX:     providers_fetch_minimax(job->pq, job->force); break;
-        default: break;
-    }
-    provider_deadline = 0;
+    providers_fetch_one(job->pq, job->force, job->cancel_flag);
     if (job->on_ready &&
         (!job->cancel_flag || InterlockedCompareExchange(job->cancel_flag, 0, 0) == 0)) {
         job->on_ready(job->id, job->pq);

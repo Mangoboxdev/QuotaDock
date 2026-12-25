@@ -17,7 +17,13 @@
 #include "language.h"
 
 #define APP_NAME_W        L"QuotaDock"
-#define APP_VERSION_W     L"1.1.6"
+#define APP_VERSION_W     L"1.2.2"
+#define DEFAULT_DOCK_SCALE_PCT 100
+#define DEFAULT_CARD_SCALE_PCT 75
+
+static inline int valid_scale_or(int percent, int fallback) {
+    return percent >= 75 && percent <= 140 ? percent : fallback;
+}
 
 #define MAX_GROUPS        6
 #define MAX_STATUS_LEN    160
@@ -94,8 +100,9 @@ typedef struct {
     wchar_t       balance_detail[96];  /* e.g. "充值 ¥10.00 · 赠送 ¥2.50" */
     DeepSeekWalletSample deepseek_wallet;
     DeepSeekBudgetView   deepseek_budget;
-    uint64_t      antigravity_account_id;
+    uint64_t      account_id;          /* Local fingerprint for account-bound quotas only */
     DWORD         antigravity_hub_pid;
+    bool          stale;               /* No new observation in the most recent attempt */
 
     time_t        last_updated;
     int           http_status;
@@ -125,15 +132,17 @@ typedef struct {
     int  card_hide_ms;        /* 100..60000 ms to auto-hide detail card after leave (default 500) */
     int  opacity;             /* 180..255 (default 246) */
     int  refresh_secs;        /* Auto refresh interval in seconds (default 120) */
+    bool smart_refresh;
     UiLanguage language;
     bool visible[PROV_COUNT]; /* Per-provider visibility toggle */
-    int  ring_scale_pct;      /* 100 = default (38px ring), 85 / 100 / 120 */
+    int  dock_scale_pct;      /* Ring dock and collapsed tab */
+    int  card_scale_pct;      /* Overview and individual provider details */
     DeepSeekBudgetSettings deepseek_budget;
 } AppConfig;
 
 typedef struct {
     ProviderQuota providers[PROV_COUNT];
-    bool          is_refreshing;
+    unsigned      manual_refresh_mask;
     time_t        last_refresh_all;
 } QuotaSnapshot;
 
@@ -250,8 +259,10 @@ static inline void quota_merge_cached_group_windows(QuotaGroup *current, const Q
 
 static inline bool quota_provider_is_shown(const AppConfig *cfg, const QuotaSnapshot *snap,
                                            ProviderId id) {
+    /* A recognized subscription keeps its place during startup and login renewal. */
     return cfg->visible[id] &&
-           (!cfg->hide_unavailable || !snap || snap->providers[id].state == STATE_OK);
+           (!cfg->hide_unavailable || !snap || snap->providers[id].state == STATE_OK ||
+            snap->providers[id].account_id != 0);
 }
 
 /* Shared visibility rules for the dock, details and tray tooltip. */
